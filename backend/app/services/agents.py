@@ -30,6 +30,7 @@ class GenRequest:
     task: str
     state: str
     core_confusion: str
+    first_question: str
     summary: str | None
     history: list[dict[str, str]]
     message: str
@@ -50,6 +51,7 @@ def build_messages(req: GenRequest) -> list[dict[str, str]]:
         task=req.task,
         state=req.state,
         core_confusion=req.core_confusion,
+        first_question=req.first_question,
         summary=req.summary,
         history=req.history,
         message=req.message,

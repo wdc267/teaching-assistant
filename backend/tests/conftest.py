@@ -32,6 +32,25 @@ def _reset_teacher_password():
     get_settings().teacher_password = ""
 
 
+@pytest.fixture(autouse=True)
+def _reset_context_settings():
+    """settings 是进程级单例，上下文压缩测试会临时调小预算，测完必须复位。"""
+    from app.config import get_settings
+
+    s = get_settings()
+    saved = (
+        s.context_char_budget,
+        s.context_keep_min_messages,
+        s.summary_min_new_messages,
+    )
+    yield
+    (
+        s.context_char_budget,
+        s.context_keep_min_messages,
+        s.summary_min_new_messages,
+    ) = saved
+
+
 @pytest.fixture()
 async def db(tmp_db_url: str) -> AsyncIterator[None]:
     """重建引擎并建表，每个测试独立的库。"""

@@ -58,6 +58,7 @@ def build_messages(
     task: str,
     state: str,
     core_confusion: str,
+    first_question: str = "",
     history: list[dict[str, str]],
     message: str,
 ) -> list[dict[str, str]]:
@@ -68,6 +69,7 @@ def build_messages(
         f"当前任务：{task or '（未指定，学生可能刚开始）'}\n"
         f"当前状态：{state}\n"
         f"核心困惑：{core_confusion or '（暂无）'}\n"
+        f"本会话最初的问题：{first_question or '（本轮即为第一问）'}\n"
         f"最近对话：\n{history_text}\n"
         f"学生本轮消息：{message}"
     )
@@ -133,12 +135,13 @@ async def judge(
     task: str,
     state: str,
     core_confusion: str,
+    first_question: str = "",
     history: list[dict[str, str]],
     message: str,
 ) -> JudgeResult:
     messages = build_messages(
         task=task, state=state, core_confusion=core_confusion,
-        history=history, message=message,
+        first_question=first_question, history=history, message=message,
     )
     for attempt in (1, 2):
         try:

@@ -25,9 +25,9 @@ from app.domain.state_machine import Decision, DecisionInput, transition
 from app.llm.base import ChatLLM, LLMError
 from app.services import guard
 from app.services.agents import GenRequest, stream_reply
-from app.services.context import make_title, recent_window
+from app.services.context import build_context, first_user_message, make_title
 from app.services.judge import JudgeResult, judge
-from app.services.summary import maybe_summarize
+from app.services.summary import maybe_summarize, summary_coverage
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +173,12 @@ async def run_turn(
     导致学生重试后出现重复消息。
     """
     messages = await repo.list_messages(session.id)  # type: ignore[arg-type]
-    history = recent_window(_history_dicts(messages), settings)
+    history = _history_dicts(messages)
+    # 窗口起点 = 摘要覆盖条数（PRD 8.3.3 边界同源）；判定的生成共用同一份窗口
+    ctx = build_context(
+        history, settings, covered=summary_coverage(session.summary)
+    )
+    first_question = first_user_message(history)
 
     jr = await judge(
         llm,
@@ -181,7 +186,8 @@ async def run_turn(
         task=session.task or "",
         state=session.state,
         core_confusion=session.core_confusion or "",
-        history=history,
+        first_question=first_question,
+        history=ctx.window,
         message=message,
     )
 
@@ -208,8 +214,9 @@ async def run_turn(
             task=task,
             state=decision.state.value,
             core_confusion=jr.core_confusion or session.core_confusion or "",
+            first_question=first_question,
             summary=session.summary,
-            history=history,
+            history=ctx.window,
             message=message,
         )
     return jr, decision, req
@@ -308,6 +315,7 @@ async def _chat_stream_locked(
                 task=req.task,
                 state=req.state,
                 core_confusion=req.core_confusion,
+                first_question=req.first_question,
                 summary=req.summary,
                 history=req.history,
                 message=req.message + GUARD_RETRY_NOTE,
@@ -347,7 +355,7 @@ async def _chat_stream_locked(
     #
     # 注意：本任务**不持有** session_lock——摘要失败只是降级，不能因为它
     # 卡住而阻塞学生下一轮消息。
-    task = asyncio.create_task(_maybe_resummarize(llm, settings, session_id, final_text))
+    task = asyncio.create_task(_maybe_resummarize(llm, settings, session_id))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
@@ -358,7 +366,7 @@ _background_tasks: set[asyncio.Task] = set()
 
 
 async def _maybe_resummarize(
-    llm: ChatLLM, settings: Settings, session_id: int, _last: str
+    llm: ChatLLM, settings: Settings, session_id: int
 ) -> None:
     try:
         s = await repo.get_session(session_id)

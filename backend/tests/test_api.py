@@ -439,6 +439,81 @@ def test_task_kept_when_turn_does_not_restate_it(db):
     assert (s.wrong_streak, s.state) == (2, "strategy")
 
 
+def test_compaction_keeps_first_question_and_leaves_no_gap(db):
+    """A22/A33：长会话压缩后，首问仍在、窗口与摘要首尾相接、摘要不每轮重算。"""
+    import asyncio
+
+    from app.config import get_settings
+    from app.db import repo
+    from app.services import chat_service
+    from app.services.context import build_context
+    from app.services.summary import summary_coverage
+
+    settings = get_settings()
+    settings.context_char_budget = 120
+    settings.context_keep_min_messages = 2
+    settings.summary_min_new_messages = 2
+
+    fake = FakeLLM(script=[answer("incorrect")] * 10, replies=["再想想。"] * 10)
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "长会话"}).json()["active_session_id"]
+
+    first = "我最初的问题是 for 循环怎么从 1 加到 100？"
+
+    async def drain_background() -> None:
+        # 摘要是后台任务：显式等它跑完，测试才可复现
+        while chat_service._background_tasks:
+            await asyncio.gather(*list(chat_service._background_tasks),
+                                 return_exceptions=True)
+
+    async def converse() -> None:
+        s = await repo.get_session(sid)
+        for i, text in enumerate([first] + [f"第{i}次：还是不对" for i in range(1, 10)]):
+            assert s is not None
+            async for _ in chat_service.chat_stream(fake, settings, s, text):
+                pass
+            await drain_background()
+            s = await repo.get_session(sid)
+
+    asyncio.run(converse())
+
+    async def snapshot():
+        s = await repo.get_session(sid)
+        msgs = await repo.list_messages(sid)
+        return s, [{"role": m.role, "content": m.content} for m in msgs]
+
+    session, history = asyncio.run(snapshot())
+    covered = summary_coverage(session.summary)
+    assert session.summary is not None
+    assert session.summary.startswith("（已压缩 ")
+    assert 0 < covered < len(history)
+
+    # 去抖：9 轮只该摘要一次（不是每轮都调模型）
+    assert 1 <= fake.text_calls <= 4
+
+    # 窗口必须从摘要覆盖处开始：摘要 + 窗口正好拼回完整历史（A22）
+    ctx = build_context(history, settings, covered=covered)
+    assert ctx.start == covered
+    assert ctx.window == history[covered:]
+    assert [m["content"] for m in history[: ctx.start]] + [
+        m["content"] for m in ctx.window
+    ] == [m["content"] for m in history]
+
+    # 下一轮生成时：首问原文与摘要同时在场（A33）
+    async def last_turn() -> None:
+        s = await repo.get_session(sid)
+        assert s is not None
+        async for _ in chat_service.chat_stream(fake, settings, s, "第10次：还是不对"):
+            pass
+        await drain_background()
+
+    asyncio.run(last_turn())
+    prompt = fake.seen_messages[-1][-1]["content"]
+    assert f"本会话最初的问题：{first}" in prompt
+    assert f"会话摘要：（已压缩 {covered} 条早期消息）" in prompt
+    assert "学生本轮消息：第10次：还是不对" in prompt
+
+
 def test_core_confusion_is_recorded_per_message(db):
     """B1.6：卡点逐轮留痕，不只是会话上最新一条。"""
     fake = FakeLLM(

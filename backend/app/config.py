@@ -27,7 +27,11 @@ class Settings(BaseSettings):
     # 状态机
     wrong_threshold: int = 2
     correct_threshold: int = 3
-    context_window: int = 20
+
+    # 上下文（PRD 8.3）：字符预算 + 保底条数，取代原来的"最近 20 条"
+    context_char_budget: int = 12000
+    context_keep_min_messages: int = 8
+    summary_min_new_messages: int = 10
 
     # 存储
     database_url: str = "sqlite+aiosqlite:///./data/app.db"
