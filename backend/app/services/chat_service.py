@@ -23,7 +23,7 @@ from app.domain import constants as C
 from app.domain.enums import Intent, Owner, State, Verdict
 from app.domain.state_machine import Decision, DecisionInput, transition
 from app.llm.base import ChatLLM, LLMError
-from app.services import guard, memory
+from app.services import guard, knowledge, memory, syntax_check
 from app.services.agents import GenRequest, stream_reply
 from app.services.context import build_context, first_user_message, make_title
 from app.services.judge import JudgeResult, judge
@@ -201,6 +201,11 @@ async def run_turn(
     )
     first_question = first_user_message(history)
 
+    # 静态语法检查（附录 B3 降级实现）：只解析、不执行，
+    # 结果只注入判定；绝不能传给 GenRequest。
+    syntax_evidence = syntax_check.render_checks(
+        syntax_check.check_message(message)
+    )
     jr = await judge(
         llm,
         settings,
@@ -210,6 +215,7 @@ async def run_turn(
         first_question=first_question,
         history=ctx.window,
         message=message,
+        syntax_evidence=syntax_evidence,
     )
 
     # 判定器给出的题目优先；本轮没识别出题目时沿用会话里已有的
@@ -265,6 +271,24 @@ async def run_turn(
             )
         )
 
+    # 教材 RAG（附录 B4.6）：只进生成侧，且只在 GUIDE/STRATEGY 的教学轮检索。
+    # 固定话术、ENCOURAGE 与判定不可用轮直接跳过；检索失败由 knowledge 降级为空串。
+    references = ""
+    if (
+        settings.rag_enabled
+        and jr.raw_ok
+        and not decision.is_fixed
+        and decision.owner in (Owner.GUIDE, Owner.STRATEGY)
+    ):
+        references = await knowledge.retrieve(
+            knowledge.build_query(
+                message,
+                task,
+                jr.core_confusion or session.core_confusion or "",
+            ),
+            settings,
+        )
+
     req = None
     if not decision.is_fixed:
         req = GenRequest(
@@ -278,6 +302,7 @@ async def run_turn(
             message=message,
             task_card=memory.render_card(visible_card),
             profile=memory.render_profile(profile),
+            references=references,
         )
     return jr, decision, req, card, profile
 
@@ -382,6 +407,7 @@ async def _chat_stream_locked(
                 message=req.message + GUARD_RETRY_NOTE,
                 task_card=req.task_card,
                 profile=req.profile,
+                references=req.references,
             )
             async for kind, payload in _generate(llm, settings, retry_req):
                 if kind == "delta":

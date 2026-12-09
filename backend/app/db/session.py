@@ -48,10 +48,11 @@ _ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("sessions", "task", "VARCHAR(60)"),
     ("sessions", "task_card", "TEXT"),
     ("messages", "core_confusion", "VARCHAR(100)"),
+    ("kb_books", "embedding_model", "VARCHAR(100)"),
 ]
 
 
-def _migrate_sync(conn) -> None:  # type: ignore[no-untyped-def]
+def migrate_schema(conn) -> None:  # type: ignore[no-untyped-def]
     from sqlalchemy import text
 
     for table, column, ddl in _ADDED_COLUMNS:
@@ -61,11 +62,24 @@ def _migrate_sync(conn) -> None:  # type: ignore[no-untyped-def]
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
 
 
+def ensure_kb_fts(conn) -> None:  # type: ignore[no-untyped-def]
+    """建教材检索用的 FTS5 虚拟表（附录 B4.6）。
+
+    SQLModel 的 ``create_all`` 不会建虚拟表，所以必须单独执行。
+    表是独立 FTS 表，只存 ``chunk_id`` 与分词后的正文；入库脚本负责同步。
+    """
+    conn.exec_driver_sql(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunks_fts "
+        "USING fts5(chunk_id UNINDEXED, content_fts)"
+    )
+
+
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         if str(engine.url).startswith("sqlite"):
-            await conn.run_sync(_migrate_sync)
+            await conn.run_sync(migrate_schema)
+            await conn.run_sync(ensure_kb_fts)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

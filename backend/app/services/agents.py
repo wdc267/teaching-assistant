@@ -36,6 +36,8 @@ class GenRequest:
     message: str
     task_card: str = ""
     profile: str = ""
+    # 教材 RAG（附录 B4.6）：只注入生成侧，判定侧不可见
+    references: str = ""
 
 
 @lru_cache
@@ -59,6 +61,7 @@ def build_messages(req: GenRequest) -> list[dict[str, str]]:
         message=req.message,
         task_card=req.task_card,
         profile=req.profile,
+        references=req.references,
     )
 
 

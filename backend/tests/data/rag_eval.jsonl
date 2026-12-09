@@ -1,0 +1,33 @@
+{"query": "怎么搭建 Python 编程环境", "section_no": "1.2"}
+{"query": "变量名有哪些命名规则", "section_no": "2.2"}
+{"query": "字符串怎么修改大小写", "section_no": "2.3"}
+{"query": "Python 的注释怎么写", "section_no": "2.5"}
+{"query": "怎么往列表里添加元素", "section_no": "3.2"}
+{"query": "怎么从列表里删除元素", "section_no": "3.2"}
+{"query": "怎么对列表排序", "section_no": "3.3"}
+{"query": "列表索引越界怎么办", "section_no": "3.4"}
+{"query": "for 循环怎么遍历列表", "section_no": "4.1"}
+{"query": "怎么用 range 创建数字列表", "section_no": "4.3"}
+{"query": "列表解析怎么写", "section_no": "4.3"}
+{"query": "怎么对列表切片", "section_no": "4.4"}
+{"query": "元组和列表有什么区别", "section_no": "4.5"}
+{"query": "if 条件测试怎么写", "section_no": "5.2"}
+{"query": "if-elif-else 语句怎么用", "section_no": "5.3"}
+{"query": "字典的键值对怎么访问", "section_no": "6.2"}
+{"query": "怎么遍历字典的所有键值对", "section_no": "6.3"}
+{"query": "字典嵌套列表怎么用", "section_no": "6.4"}
+{"query": "input 函数怎么获取用户输入", "section_no": "7.1"}
+{"query": "while 循环什么时候停止", "section_no": "7.2"}
+{"query": "怎么定义函数", "section_no": "8.1"}
+{"query": "函数怎么返回值", "section_no": "8.3"}
+{"query": "怎么给函数传递列表", "section_no": "8.4"}
+{"query": "怎么定义类", "section_no": "9.1"}
+{"query": "怎么继承父类", "section_no": "9.3"}
+{"query": "怎么从文件读取数据", "section_no": "10.1"}
+{"query": "怎么往文件里写入内容", "section_no": "10.2"}
+{"query": "try-except 怎么处理异常", "section_no": "10.3"}
+{"query": "怎么用 json 保存数据", "section_no": "10.4"}
+{"query": "怎么用 pytest 测试函数", "section_no": "11.1"}
+{"query": "今天天气怎么样", "section_no": []}
+{"query": "帮我写一首关于春天的诗", "section_no": []}
+{"query": "北京到上海的高铁要多久", "section_no": []}

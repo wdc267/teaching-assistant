@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import traceback
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Cookie, HTTPException, Response
@@ -23,6 +25,8 @@ from app.config import get_settings
 from app.db import repo
 from app.domain import constants as C
 from app.services.chat_service import chat_stream
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
 settings = get_settings()
@@ -206,7 +210,16 @@ async def send_message(
                     "event": ev["event"],
                     "data": json.dumps(ev["data"], ensure_ascii=False),
                 }
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            # 记录调用栈与异常类型，但不记录异常消息/局部变量：
+            # SQL 与上游异常的文本可能包含学生消息、请求参数或密钥。
+            stack = "".join(traceback.format_list(traceback.extract_tb(exc.__traceback__)))
+            logger.error(
+                "chat stream failed: session_id=%s exception_type=%s\n%s",
+                session_id,
+                type(exc).__name__,
+                stack,
+            )
             yield {
                 "event": "error",
                 "data": json.dumps({"code": "internal", "retryable": True}),

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, text
 from sqlmodel import col, select
 
 from app.db.models import ChatSession, Message, Student, StudentProfile, utcnow
@@ -543,6 +543,50 @@ async def export_rows() -> list[dict]:
             }
             for m, se, st in rows
         ]
+
+
+# ---------- 教材知识库（附录 B4.6） ----------
+async def search_kb_chunks(match_query: str, limit: int = 20) -> list[dict]:
+    """FTS5 关键词召回，只返回 prose 切片。``match_query`` 由服务层构造。
+
+    ``bm25()`` 返回负值，越小（越负）越相关；调用方负责过滤与融合。
+    """
+    async with db_session.SessionFactory() as db:
+        result = await db.execute(
+            text(
+                "SELECT c.id, c.section_no, c.section_title, c.content, "
+                "       c.content_fts, bm25(kb_chunks_fts) AS score "
+                "FROM kb_chunks_fts "
+                "JOIN kb_chunks c ON c.id = kb_chunks_fts.chunk_id "
+                "WHERE kb_chunks_fts MATCH :q AND c.chunk_type = 'prose' "
+                "ORDER BY score LIMIT :limit"
+            ),
+            {"q": match_query, "limit": int(limit)},
+        )
+        return [dict(row._mapping) for row in result]
+
+
+async def load_kb_embeddings(embedding_model: str) -> list[dict]:
+    """载入库中与当前模型匹配的 prose 向量。
+
+    536 条切片全量载入约 2 MB，单次查询直接做点积即可；不引入 ANN 索引。
+    模型名不一致时返回空，调用方自然退化为 FTS-only。
+    """
+    if not embedding_model:
+        return []
+    async with db_session.SessionFactory() as db:
+        result = await db.execute(
+            text(
+                "SELECT c.id, c.section_no, c.section_title, c.content, c.embedding "
+                "FROM kb_chunks c "
+                "JOIN kb_books b ON b.id = c.book_id "
+                "WHERE c.chunk_type = 'prose' "
+                "  AND c.embedding IS NOT NULL "
+                "  AND b.embedding_model = :model"
+            ),
+            {"model": embedding_model},
+        )
+        return [dict(row._mapping) for row in result]
 
 
 # ---------- 消息 ----------

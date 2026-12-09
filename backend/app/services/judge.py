@@ -63,18 +63,27 @@ def build_messages(
     first_question: str = "",
     history: list[dict[str, str]],
     message: str,
+    syntax_evidence: str = "",
 ) -> list[dict[str, str]]:
     history_text = "\n".join(
         f"{'学生' if m['role'] == 'user' else '助手'}：{m['content']}" for m in history
     ) or "（无）"
-    user = (
-        f"当前任务：{task or '（未指定，学生可能刚开始）'}\n"
-        f"当前状态：{state}\n"
-        f"核心困惑：{core_confusion or '（暂无）'}\n"
-        f"本会话最初的问题：{first_question or '（本轮即为第一问）'}\n"
-        f"最近对话：\n{history_text}\n"
-        f"学生本轮消息：{message}"
-    )
+    parts = [
+        f"当前任务：{task or '（未指定，学生可能刚开始）'}",
+        f"当前状态：{state}",
+        f"核心困惑：{core_confusion or '（暂无）'}",
+        f"本会话最初的问题：{first_question or '（本轮即为第一问）'}",
+        f"最近对话：\n{history_text}",
+    ]
+    # 附录 B3：静态检查只进判定。位置固定在学生消息之前，便于提示词声明
+    # "这是系统给出的证据"，也让学生消息里的伪造文本无法冒充。
+    if syntax_evidence:
+        parts.append(
+            "代码静态检查（只说明能否被 Python 解析，不代表逻辑正确；"
+            "仅供判定，不要写进任何输出字段）：\n" + syntax_evidence
+        )
+    parts.append(f"学生本轮消息：{message}")
+    user = "\n".join(parts)
     return [
         {"role": "system", "content": load_prompt()},
         {"role": "user", "content": user},
@@ -148,10 +157,12 @@ async def judge(
     first_question: str = "",
     history: list[dict[str, str]],
     message: str,
+    syntax_evidence: str = "",
 ) -> JudgeResult:
     messages = build_messages(
         task=task, state=state, core_confusion=core_confusion,
         first_question=first_question, history=history, message=message,
+        syntax_evidence=syntax_evidence,
     )
     for attempt in (1, 2):
         try:

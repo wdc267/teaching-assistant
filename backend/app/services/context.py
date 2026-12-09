@@ -178,6 +178,7 @@ def build_agent_messages(
     message: str,
     task_card: str = "",
     profile: str = "",
+    references: str = "",
 ) -> list[dict[str, str]]:
     parts = [
         f"当前任务：{task or '（学生尚未说明具体题目）'}",
@@ -193,6 +194,11 @@ def build_agent_messages(
     if task_card:
         parts.append(f"任务卡：\n{task_card}")
     parts.append(f"最近对话：\n{render_history(history)}")
+    if references:
+        parts.append(
+            "教材参考（仅用于理解概念，不得逐字复述，不得提及书名或页码）：\n"
+            + references
+        )
     parts.append(f"学生本轮消息：{message}")
 
     return [

@@ -98,6 +98,30 @@ export async function newSession(): Promise<void> {
   store.drawerOpen = false
 }
 
+function chatErrorMessage(code: string, retryable: boolean): string {
+  switch (code) {
+    case 'judge_unavailable':
+      return '判定服务暂时不可用，本轮未计入，请稍后重试'
+    case 'llm_error':
+      return '回复生成失败，请稍后重试'
+    case 'internal':
+      return '服务器处理出错，请稍后重试；若持续出现，请联系老师'
+    case 'http_401':
+      return '登录已失效，请刷新页面后重新输入姓名'
+    case 'http_404':
+      return '当前会话不存在或已删除，请切换或新建会话'
+    case 'http_422':
+      return '消息不符合要求，请检查内容是否为空或超过 4000 字'
+    case 'http_429':
+      return '发送过于频繁，请稍后重试'
+    default:
+      if (/^http_5\d{2}$/.test(code)) {
+        return `服务器暂时不可用（${code.slice(5)}），请稍后重试`
+      }
+      return retryable ? '本次请求暂时未能完成，请稍后重试' : '本次请求失败，请稍后再试'
+  }
+}
+
 export async function sendMessage(text: string): Promise<void> {
   const content = text.trim()
   if (!content || store.streaming || store.activeSessionId === null) return
@@ -146,18 +170,18 @@ export async function sendMessage(text: string): Promise<void> {
           refreshTail()
         },
         onError: (code, retryable) => {
-          store.error = retryable ? '连接暂时不稳定，可以再发一次' : '出现错误，请稍后再试'
+          if (store.activeSessionId !== targetSession) return
+          store.error = chatErrorMessage(code, retryable)
           if (!assistant.content) {
             assistant.content = '（本轮没有返回内容）'
           }
           assistant.pending = false
-          void code
         },
       },
       controller.signal,
     )
   } catch (e) {
-    if ((e as Error).name !== 'AbortError') {
+    if (store.activeSessionId === targetSession && (e as Error).name !== 'AbortError') {
       store.error = '网络中断，请重试'
     }
   } finally {

@@ -51,6 +51,21 @@ def _reset_context_settings():
     ) = saved
 
 
+@pytest.fixture(autouse=True)
+def _reset_embedding_settings():
+    """settings 是进程级单例：清空本机 .env 里的 embedding 配置，
+    避免测试调用真实 API；需要测试向量路径的用例自行 monkeypatch。"""
+    from app.config import get_settings
+
+    s = get_settings()
+    saved = (s.embedding_base_url, s.embedding_api_key, s.embedding_model)
+    s.embedding_base_url = ""
+    s.embedding_api_key = ""
+    s.embedding_model = ""
+    yield
+    s.embedding_base_url, s.embedding_api_key, s.embedding_model = saved
+
+
 @pytest.fixture()
 async def db(tmp_db_url: str) -> AsyncIterator[None]:
     """重建引擎并建表，每个测试独立的库。"""
@@ -69,5 +84,7 @@ async def db(tmp_db_url: str) -> AsyncIterator[None]:
 
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
+        # FTS5 虚拟表不在 metadata 里，测试库也要显式创建
+        await conn.run_sync(db_session.ensure_kb_fts)
     yield
     await engine.dispose()

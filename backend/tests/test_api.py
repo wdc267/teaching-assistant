@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
@@ -18,10 +19,12 @@ class FakeLLM:
     reply_calls: int = 0
     text_calls: int = 0
     seen_messages: list[list[dict]] = field(default_factory=list)
+    judge_messages: list[list[dict]] = field(default_factory=list)
 
     async def chat_json(self, messages, *, model, temperature=0.0, timeout=8.0,
                         max_tokens: int | None = None) -> dict:
         self.judge_calls += 1
+        self.judge_messages.append(messages)
         if self.script:
             return self.script.pop(0)
         return {"intent": "question", "verdict": None, "task": "",
@@ -322,6 +325,49 @@ def test_generate_failure_persists_nothing(db):
     s = asyncio.run(repo.get_session(sid))
     # 状态未推进，计数未变
     assert (s.state, s.wrong_streak, s.correct_streak) == ("guide", 0, 0)
+
+
+def test_internal_stream_error_logs_safe_stack(db, monkeypatch, caplog):
+    """内部异常保留定位信息，不把学生正文或异常中的密钥写入日志/SSE。"""
+    from app.api import routes
+
+    client = make_client(FakeLLM())
+    sid = client.post("/api/students/lookup", json={"name": "内部异常测试"}).json()["active_session_id"]
+    student_text = "这是一条不应该写入日志的学生原文"
+    secret = "sk-test-private-token"
+
+    async def broken_stream(*_args, **_kwargs):
+        # 模拟 SQL/上游异常把输入和敏感请求参数带在异常消息里。
+        raise RuntimeError(f"{student_text} {secret}")
+        yield {}  # pragma: no cover
+
+    monkeypatch.setattr(routes, "chat_stream", broken_stream)
+    with caplog.at_level(logging.ERROR, logger="app.api.routes"):
+        with client.stream("POST", f"/api/sessions/{sid}/messages",
+                           json={"content": student_text}) as r:
+            assert r.status_code == 200
+            lines = list(r.iter_lines())
+
+    assert "event: error" in lines
+    payloads = [json.loads(line[5:].strip()) for line in lines if line.startswith("data:")]
+    assert payloads == [{"code": "internal", "retryable": True}]
+    assert "event: done" not in lines
+
+    records = [record for record in caplog.records if record.name == "app.api.routes"]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.ERROR
+    message = record.getMessage()
+    assert f"session_id={sid}" in message
+    assert "exception_type=RuntimeError" in message
+    assert "routes.py" in message
+    assert "broken_stream" in message
+    assert record.exc_info is None  # 避免默认 formatter 把原始异常消息追加到日志
+    assert student_text not in caplog.text
+    assert secret not in caplog.text
+    assert student_text not in "\n".join(lines)
+    assert secret not in "\n".join(lines)
+    assert client.get(f"/api/sessions/{sid}").json()["messages"] == []
 
 
 class LeakyLLM(FakeLLM):
@@ -972,3 +1018,196 @@ def test_profile_is_delayed_past_fixed_first_turn(db):
     # 之后不再注入
     asyncio.run(turn("我先试试"))
     assert "长期背景" not in fake.seen_messages[-1][-1]["content"]
+
+
+def test_syntax_evidence_reaches_judge_but_not_generation(db):
+    """B3：静态检查只进判定，生成上下文里不能出现。"""
+    fake = FakeLLM(
+        script=[answer("incorrect")],
+        replies=["先检查循环条件后面的标点。"],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "静态检查"}).json()[
+        "active_session_id"
+    ]
+
+    content = "我写的：\n```python\ns = 0\nfor i in range(1, 101)\n    s = s + i\n```"
+    with client.stream(
+        "POST", f"/api/sessions/{sid}/messages", json={"content": content}
+    ) as r:
+        assert r.status_code == 200
+        r.read()
+
+    judge_prompt = fake.judge_messages[-1][-1]["content"]
+    assert "代码静态检查" in judge_prompt
+    assert "无法解析" in judge_prompt
+    assert "第 2 行附近" in judge_prompt
+
+    gen_prompt = fake.seen_messages[-1][-1]["content"]
+    assert "代码静态检查" not in gen_prompt
+    assert "无法解析" not in gen_prompt
+
+
+def test_no_syntax_evidence_without_code(db):
+    fake = FakeLLM(script=[answer("incorrect")], replies=["再想想。"])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "无代码"}).json()[
+        "active_session_id"
+    ]
+
+    with client.stream(
+        "POST", f"/api/sessions/{sid}/messages", json={"content": "还是不对"}
+    ) as r:
+        assert r.status_code == 200
+        r.read()
+
+    assert "代码静态检查" not in fake.judge_messages[-1][-1]["content"]
+
+
+def _seed_kb() -> None:
+    """写入一条 prose 切片与对应的 FTS 行，供 RAG 注入测试使用。"""
+    import asyncio
+
+    from sqlalchemy import text
+
+    from app.db import session as db_session
+    from app.db.models import KbBook, KbChunk
+    from app.services import knowledge
+
+    async def seed() -> None:
+        async with db_session.SessionFactory() as db:
+            book = KbBook(
+                title="测试教材", edition="t", source_hash="api-rag-1", page_count=10
+            )
+            db.add(book)
+            await db.flush()
+            content = "在列表中添加元素可以使用 append 方法，列表会按顺序保存元素。"
+            chunk = KbChunk(
+                book_id=book.id,
+                section_no="3.2.2",
+                section_title="在列表中添加元素",
+                chunk_type="prose",
+                content=content,
+                content_fts=" ".join(knowledge.tokenize_fts(content)),
+            )
+            db.add(chunk)
+            await db.flush()
+            await db.execute(
+                text(
+                    "INSERT INTO kb_chunks_fts (chunk_id, content_fts) "
+                    "VALUES (:id, :fts)"
+                ),
+                [{"id": chunk.id, "fts": chunk.content_fts}],
+            )
+            await db.commit()
+
+    asyncio.run(seed())
+
+
+def _send(client: TestClient, sid: int, content: str) -> None:
+    with client.stream(
+        "POST", f"/api/sessions/{sid}/messages", json={"content": content}
+    ) as r:
+        assert r.status_code == 200
+        r.read()
+
+
+def test_rag_references_reach_generation_but_not_judge(db, monkeypatch):
+    from app.config import get_settings
+
+    _seed_kb()
+    monkeypatch.setattr(get_settings(), "rag_enabled", True)
+    fake = FakeLLM(
+        script=[
+            {
+                "intent": "question",
+                "verdict": None,
+                "task": "列表添加元素",
+                "core_confusion": "",
+                "confidence": 0.9,
+            }
+        ],
+        replies=["你觉得列表应该怎么保存这些元素？"],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "RAG 学生"}).json()[
+        "active_session_id"
+    ]
+
+    _send(client, sid, "列表怎么添加元素")
+
+    gen_prompt = fake.seen_messages[-1][-1]["content"]
+    judge_prompt = fake.judge_messages[-1][-1]["content"]
+    assert "教材参考" in gen_prompt
+    assert "在列表中添加元素" in gen_prompt
+    assert "教材参考" not in judge_prompt
+    assert "在列表中添加元素" not in judge_prompt
+
+
+def test_rag_disabled_by_default_does_not_inject(db):
+    _seed_kb()
+    fake = FakeLLM(
+        script=[
+            {
+                "intent": "question",
+                "verdict": None,
+                "task": "列表添加元素",
+                "core_confusion": "",
+                "confidence": 0.9,
+            }
+        ],
+        replies=["再想想。"],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "RAG 关闭"}).json()[
+        "active_session_id"
+    ]
+
+    _send(client, sid, "列表怎么添加元素")
+    assert "教材参考" not in fake.seen_messages[-1][-1]["content"]
+
+
+def test_rag_not_injected_in_encourage(db, monkeypatch):
+    import asyncio
+
+    from app.config import get_settings
+    from app.db import repo
+
+    _seed_kb()
+    monkeypatch.setattr(get_settings(), "rag_enabled", True)
+    fake = FakeLLM(script=[answer("correct")], replies=["连续三次正确，很棒！"])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "RAG 鼓励"}).json()[
+        "active_session_id"
+    ]
+    asyncio.run(
+        repo.update_session_state(
+            sid, state="encourage", wrong_streak=0, correct_streak=3
+        )
+    )
+
+    _send(client, sid, "列表怎么添加元素")
+    assert "教材参考" not in fake.seen_messages[-1][-1]["content"]
+
+
+def test_rag_failure_does_not_break_turn(db, monkeypatch):
+    from app.config import get_settings
+    from app.services import knowledge
+
+    monkeypatch.setattr(get_settings(), "rag_enabled", True)
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("index unavailable")
+
+    # 保留 retrieve 的降级外壳，只让底层检索失败
+    monkeypatch.setattr(knowledge, "search", boom)
+    fake = FakeLLM(
+        script=[answer("incorrect")], replies=["先看看列表是怎么保存数据的？"]
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "RAG 降级"}).json()[
+        "active_session_id"
+    ]
+
+    _send(client, sid, "列表怎么添加元素")
+    assert fake.reply_calls == 1

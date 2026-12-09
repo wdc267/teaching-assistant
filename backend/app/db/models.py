@@ -54,6 +54,42 @@ class StudentProfile(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+class KbBook(SQLModel, table=True):
+    """教材知识库的书目（附录 B4.6）。当前只收录一本教材。"""
+
+    __tablename__ = "kb_books"
+
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(default="", max_length=200)
+    edition: str = Field(default="", max_length=100)
+    # PDF 字节哈希：重复导入时先删后插的幂等键
+    source_hash: str = Field(index=True, unique=True, max_length=64)
+    page_count: int = Field(default=0)
+    # 入库时使用的 embedding 模型；与运行时配置不一致则跳过向量召回
+    embedding_model: str = Field(default="", max_length=100)
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class KbChunk(SQLModel, table=True):
+    """教材切片。只有 ``prose`` 会进 FTS 索引与生成上下文。"""
+
+    __tablename__ = "kb_chunks"
+
+    id: int | None = Field(default=None, primary_key=True)
+    book_id: int = Field(foreign_key="kb_books.id", index=True)
+    part: str = Field(default="", max_length=100)
+    chapter: str = Field(default="", max_length=100)
+    section_no: str = Field(default="", max_length=16, index=True)
+    section_title: str = Field(default="", max_length=120)
+    page_start: int = Field(default=0)
+    page_end: int = Field(default=0)
+    chunk_type: str = Field(default="prose", max_length=16, index=True)
+    content: str
+    content_fts: str = Field(default="")
+    # 归一化 float32 BLOB；非 prose 或 --no-embedding 入库时保持 NULL
+    embedding: bytes | None = Field(default=None)
+
+
 class Message(SQLModel, table=True):
     __tablename__ = "messages"
 

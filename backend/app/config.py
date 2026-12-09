@@ -33,6 +33,28 @@ class Settings(BaseSettings):
     context_keep_min_messages: int = 8
     summary_min_new_messages: int = 10
 
+    # 教材 RAG（附录 B4.6）。默认关闭；索引缺失/检索失败都不影响对话。
+    rag_enabled: bool = False
+    rag_source_pdf: str = ""
+    rag_max_chars: int = 1200
+    rag_top_k: int = 4
+    rag_recall_k: int = 20
+    # 整体检索上限；远程 embedding 留出时间，超时仍可退回 FTS
+    rag_timeout_ms: int = 800
+    rag_embed_timeout_ms: int = 500
+    rag_chunk_chars: int = 600
+    rag_chunk_overlap: int = 80
+    rag_min_match_terms: int = 2
+    rag_min_cosine: float = 0.35
+    rag_rrf_k: int = 60
+
+    # Embedding（OpenAI 兼容协议；DeepSeek 不提供，需单独配置）
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = ""
+    embedding_batch_size: int = 16
+    embedding_timeout: float = 30.0
+
     # 存储
     database_url: str = "sqlite+aiosqlite:///./data/app.db"
 
