@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     cookie_name: str = "ta_student"
     cookie_max_age: int = 60 * 60 * 24 * 30
 
+    # 教师端。留空 = 整体关闭（避免误开放），设置后才启用 /api/teacher/*
+    teacher_password: str = ""
+    teacher_cookie_name: str = "ta_teacher"
+    teacher_cookie_max_age: int = 60 * 60 * 12
+
 
 @lru_cache
 def get_settings() -> Settings:

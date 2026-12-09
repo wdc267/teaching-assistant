@@ -548,6 +548,159 @@ def test_short_reply_is_streamed_without_waiting_for_full_generation(db):
     assert delay < 0.8, f"首字延迟 {delay:.2f}s，说明仍在等整段生成"
 
 
+# ---------- 教师端 ----------
+def _teacher_client(fake: FakeLLM, password: str | None = "teacher-pass") -> TestClient:
+    """教师端与测试共用 settings 单例；直接改属性即可，无需重启进程。"""
+    from app.api import teacher_auth
+    from app.config import get_settings
+
+    get_settings().teacher_password = password or ""
+    _ = teacher_auth
+    client = make_client(fake)
+    return client
+
+
+def _login_teacher(client: TestClient, password: str = "teacher-pass") -> None:
+    r = client.post("/api/teacher/login", json={"password": password})
+    assert r.status_code == 200, r.text
+
+
+def _seed_student(client: TestClient, name: str, texts: tuple[str, ...]) -> int:
+    sid = client.post("/api/students/lookup", json={"name": name}).json()["active_session_id"]
+    for text in texts:
+        with client.stream("POST", f"/api/sessions/{sid}/messages", json={"content": text}) as r:
+            r.read()
+    return sid
+
+
+def test_teacher_disabled_when_no_password(db):
+    """未配置口令时整体关闭，而不是开放一个空口令入口。"""
+    client = _teacher_client(FakeLLM(), password=None)
+    assert client.get("/api/teacher/students").status_code == 503
+    assert client.post("/api/teacher/login", json={"password": ""}).status_code == 422
+    assert client.post("/api/teacher/login", json={"password": "x"}).status_code == 503
+
+
+def test_teacher_requires_login(db):
+    client = _teacher_client(FakeLLM())
+    assert client.get("/api/teacher/students").status_code == 401
+    assert client.get("/api/teacher/me").status_code == 401
+    assert client.post("/api/teacher/login", json={"password": "wrong"}).status_code == 401
+
+    _login_teacher(client)
+    assert client.get("/api/teacher/me").json()["enabled"] is True
+
+
+def test_student_cookie_cannot_access_teacher_api(db):
+    """两套 cookie 用不同 salt：学生登录态不能越权进教师端。"""
+    client = _teacher_client(FakeLLM(), password="teacher-pass")
+    client.post("/api/students/lookup", json={"name": "学生甲"})
+    assert client.get("/api/teacher/students").status_code == 401
+
+
+def test_teacher_lists_students_with_internal_metrics(db):
+    """教师端要能看到状态机指标——学生端接口刻意不给的东西。"""
+    fake = FakeLLM(
+        script=[answer("incorrect"), answer("incorrect")],
+        replies=["再想想。", "看输入。"],
+        summaries=[],
+    )
+    client = _teacher_client(fake)
+    _seed_student(client, "学生乙", ("错1", "错2"))
+    _login_teacher(client)
+
+    items = client.get("/api/teacher/students").json()["items"]
+    row = next(x for x in items if x["name"] == "学生乙")
+    assert row["turn_count"] == 2
+    assert row["task_count"] == 1
+    assert row["state"] == "strategy"
+    assert row["wrong_streak"] == 2
+
+
+def test_teacher_sees_soft_deleted_sessions_and_can_hard_delete(db):
+    import asyncio
+
+    from app.db import repo
+
+    fake = FakeLLM(script=[answer("incorrect")], replies=["再想想。"], summaries=[])
+    client = _teacher_client(fake)
+    sid = _seed_student(client, "学生丙", ("错1",))
+    student_id = client.get("/api/me").json()["student_id"]
+
+    # 学生软删除
+    assert client.delete(f"/api/sessions/{sid}").status_code == 204
+
+    _login_teacher(client)
+    detail = client.get(f"/api/teacher/students/{student_id}").json()
+    assert detail["stats"]["deleted_session_count"] == 1
+    assert detail["sessions"][0]["deleted_at"] is not None
+
+    # 教师能看到已删除会话的逐轮留痕
+    sd = client.get(f"/api/teacher/sessions/{sid}").json()
+    assert len(sd["messages"]) == 2
+    assert sd["messages"][0]["intent"] == "answer"
+    assert sd["messages"][0]["core_confusion"] == "循环条件写错"
+    assert sd["messages"][1]["state_after"] == "guide"
+
+    # 硬删除：库里真的没有了
+    assert client.delete(f"/api/teacher/sessions/{sid}").status_code == 204
+    assert client.get(f"/api/teacher/sessions/{sid}").status_code == 404
+
+    async def gone():
+        return await repo.get_session(sid), await repo.list_messages(sid)
+
+    session_row, msgs = asyncio.run(gone())
+    assert session_row is None
+    assert msgs == []
+
+
+def test_teacher_deletes_student_and_all_data(db):
+    import asyncio
+
+    from app.db import repo
+
+    fake = FakeLLM(script=[answer("incorrect")], replies=["再想想。"], summaries=[])
+    client = _teacher_client(fake)
+    sid = _seed_student(client, "学生丁", ("错1",))
+    student_id = client.get("/api/me").json()["student_id"]
+
+    _login_teacher(client)
+    assert client.delete(f"/api/teacher/students/{student_id}").status_code == 204
+    assert client.delete(f"/api/teacher/students/{student_id}").status_code == 404
+
+    async def check():
+        return (
+            await repo.get_student(student_id),
+            await repo.get_session(sid),
+            await repo.list_messages(sid),
+        )
+
+    student, session_row, msgs = asyncio.run(check())
+    assert student is None and session_row is None and msgs == []
+
+
+def test_teacher_export_csv_with_and_without_anonymize(db):
+    fake = FakeLLM(script=[answer("incorrect")], replies=["再想想。"], summaries=[])
+    client = _teacher_client(fake)
+    _seed_student(client, "学生戊", ("错1",))
+    _login_teacher(client)
+
+    plain = client.get("/api/teacher/export.csv")
+    assert plain.status_code == 200
+    assert plain.headers["content-type"].startswith("text/csv")
+    assert "学生戊" in plain.text
+    assert "core_confusion" in plain.text.splitlines()[0]
+
+    masked = client.get("/api/teacher/export.csv?anonymize=1")
+    assert masked.status_code == 200
+    assert "学生戊" not in masked.text
+    assert "stu_" in masked.text
+
+    # 未登录不能导出
+    anon = _teacher_client(FakeLLM())
+    assert anon.get("/api/teacher/export.csv").status_code == 401
+
+
 def test_chinese_enum_values_are_normalized():
     """模型把枚举翻译成中文时必须能兜住（v4-pro 实测会出现）。"""
     from app.services.judge import parse

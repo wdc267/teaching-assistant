@@ -302,6 +302,8 @@ GET    /api/students/me/export     导出 JSON（全部会话 + 消息）
 
 第三个接口对应《个人信息保护法》的"数据可携带权"，不是可选项。
 
+**已落地部分**：`DELETE /api/sessions/{id}`（学生软删除）、教师端 `DELETE /api/teacher/sessions/{id}` 与 `DELETE /api/teacher/students/{id}`（真正的硬删除）、`GET /api/teacher/export.csv`（含 `anonymize=1` 脱敏）。仍缺 `DELETE /api/students/me` 与 `GET /api/students/me/export`——学生自助的数据可携带权接口，留待下一轮。
+
 ### B5.3 设计 B-D2：用量记录
 
 `messages` 表增 `usage_json`（TEXT）：
@@ -338,6 +340,8 @@ GET    /api/students/me/export     导出 JSON（全部会话 + 消息）
 `config_json` 承载主文档 7.3 的可配置参数（`wrong_threshold` / `correct_threshold`）。当前这两个值是全局 `.env`，改一个班会影响所有班——这是 P1「阈值按班级配置」的前置条件。
 
 教师端 MVP 只做**只读视图 + CSV 导出**，不做管理界面（与主文档 3.3 一致）。
+
+**已落地**：`/teacher` 单页后台（学生列表、学生详情、逐轮判定留痕、会话/整生硬删除、CSV 导出含脱敏参数）。仍不做多班级隔离与教师账号体系——单一口令 + 独立 cookie，见主文档 10.4。
 
 ### B5.6 设计 B-D5：迁移
 

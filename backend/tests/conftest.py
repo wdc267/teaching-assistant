@@ -21,6 +21,17 @@ def _isolate_env(monkeypatch, tmp_db_url: str):
     monkeypatch.setenv("MODEL_API_KEY", "test-key")
 
 
+@pytest.fixture(autouse=True)
+def _reset_teacher_password():
+    """settings 是进程级单例，教师端测试改过口令后必须复位，
+    否则本地 .env 里配了口令时会污染"未配置时关闭"这类测试。"""
+    from app.config import get_settings
+
+    get_settings().teacher_password = ""
+    yield
+    get_settings().teacher_password = ""
+
+
 @pytest.fixture()
 async def db(tmp_db_url: str) -> AsyncIterator[None]:
     """重建引擎并建表，每个测试独立的库。"""

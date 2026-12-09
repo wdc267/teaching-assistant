@@ -42,6 +42,7 @@ cp .env.example .env
 | `WRONG_THRESHOLD` | 连续错误几次升级到策略智能体，默认 2 |
 | `CORRECT_THRESHOLD` | 连续正确几次进入鼓励态，默认 3 |
 | `DATABASE_URL` | 默认 `sqlite+aiosqlite:///./data/app.db` |
+| `TEACHER_PASSWORD` | 教师端口令。**留空则教师端整体关闭** |
 
 ## 运行
 
@@ -51,6 +52,14 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 打开 http://localhost:8000 。**必须单 worker**：SQLite 多进程写会互相阻塞。
+
+教师管理后台：在 `.env` 设置 `TEACHER_PASSWORD` 后重启，访问 http://localhost:8000/teacher 。
+
+- 独立的 `ta_teacher` cookie，与学生 cookie 不同 salt，互不通用
+- 可见班级学生列表、每生状态机状态与计数、已软删除会话、逐轮判定留痕
+- 提供会话/整生数据的**硬删除**（学生端只有软删除）
+- `?anonymize=1` 导出脱敏 CSV（姓名换哈希），供教研使用
+- 未设置口令时 `/api/teacher/*` 返回 503，`/teacher` 显示"未启用"
 
 开发时前后端分离：
 
@@ -64,7 +73,7 @@ cd frontend && pnpm dev      # http://localhost:5173，/api 已代理到 8000
 ## 测试
 
 ```bash
-cd backend && python -m pytest            # 81 项
+cd backend && python -m pytest            # 88 项
 cd frontend && pnpm test                  # SSE 解析器
 ```
 

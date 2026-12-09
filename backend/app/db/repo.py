@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlmodel import col, select
 
 from app.db.models import ChatSession, Message, Student, utcnow
@@ -207,6 +207,265 @@ async def student_overview(student_id: int) -> dict:
             "active_days": active_days,
             "recent_tasks": recent_tasks,
         }
+
+
+# ---------- 教师端 ----------
+# 教师可见范围与学生的唯一区别：教师能看到状态机指标与已软删除的会话。
+async def list_students_with_stats() -> list[dict]:
+    """全班学生列表。按最近活跃倒序，统计口径与个人中心一致。"""
+    async with db_session.SessionFactory() as db:
+        live = col(ChatSession.deleted_at).is_(None)
+        students = (
+            await db.exec(select(Student).order_by(col(Student.last_seen_at).desc()))
+        ).all()
+
+        # 一次聚合出所有学生的轮次与题目数，避免 N+1
+        per_student = {}
+        rows = (
+            await db.exec(
+                select(
+                    ChatSession.student_id,
+                    func.count(func.distinct(col(ChatSession.task))).label("tasks"),
+                    func.max(col(ChatSession.updated_at)).label("last_at"),
+                )
+                .where(live)
+                .group_by(col(ChatSession.student_id))
+            )
+        ).all()
+        for student_id, tasks, last_at in rows:
+            per_student[student_id] = {"task_count": int(tasks), "last_at": last_at}
+
+        turns = {}
+        rows = (
+            await db.exec(
+                select(
+                    ChatSession.student_id,
+                    func.count().label("n"),
+                )
+                .select_from(Message)
+                .join(ChatSession, col(Message.session_id) == col(ChatSession.id))
+                .where(live, Message.role == "user")
+                .group_by(col(ChatSession.student_id))
+            )
+        ).all()
+        for student_id, n in rows:
+            turns[student_id] = int(n)
+
+        # 当前状态取该生"最近一个未删除会话"
+        states = {}
+        rows = (
+            await db.exec(
+                select(ChatSession.student_id, ChatSession.state, ChatSession.wrong_streak,
+                       ChatSession.correct_streak, ChatSession.updated_at)
+                .where(live)
+                .order_by(col(ChatSession.updated_at))
+            )
+        ).all()
+        for student_id, state, wrong, correct, _ts in rows:
+            states[student_id] = {"state": state, "wrong_streak": wrong,
+                                  "correct_streak": correct}
+
+        out = []
+        for s in students:
+            stat = per_student.get(s.id, {})
+            out.append({
+                "student_id": s.id,
+                "name": s.name,
+                "last_seen_at": s.last_seen_at,
+                "turn_count": turns.get(s.id, 0),
+                "task_count": stat.get("task_count", 0),
+                "last_active_at": stat.get("last_at"),
+                **(states.get(s.id) or {"state": None, "wrong_streak": 0,
+                                        "correct_streak": 0}),
+            })
+        # 无会话的学生排后面，有活动的按最后活跃时间倒序
+        out.sort(key=lambda r: (r["last_active_at"] is None,
+                                -(r["last_active_at"].timestamp() if r["last_active_at"] else 0)))
+        return out
+
+
+async def teacher_student_detail(student_id: int) -> dict | None:
+    """学生详情：包含已软删除的会话，教师需要看到"学生删了什么"。"""
+    async with db_session.SessionFactory() as db:
+        student = await db.get(Student, student_id)
+        if student is None:
+            return None
+
+        count_sub = (
+            select(col(Message.session_id), func.count().label("n"))
+            .group_by(col(Message.session_id))
+            .subquery()
+        )
+        rows = (
+            await db.exec(
+                select(ChatSession, func.coalesce(count_sub.c.n, 0))
+                .outerjoin(count_sub, count_sub.c.session_id == ChatSession.id)
+                .where(ChatSession.student_id == student_id)
+                .order_by(col(ChatSession.updated_at).desc())
+            )
+        ).all()
+
+        sessions = [
+            {
+                "id": s.id,
+                "title": s.title,
+                "state": s.state,
+                "wrong_streak": s.wrong_streak,
+                "correct_streak": s.correct_streak,
+                "task": s.task,
+                "core_confusion": s.core_confusion,
+                "created_at": s.created_at,
+                "updated_at": s.updated_at,
+                "deleted_at": s.deleted_at,
+                "message_count": int(n),
+            }
+            for s, n in rows
+        ]
+
+        live_sessions = [x for x in sessions if x["deleted_at"] is None]
+        turn_count = int(
+            (
+                await db.exec(
+                    select(func.count())
+                    .select_from(Message)
+                    .join(ChatSession, col(Message.session_id) == col(ChatSession.id))
+                    .where(ChatSession.student_id == student_id,
+                           ChatSession.deleted_at.is_(None),
+                           Message.role == "user")
+                )
+            ).one()
+        )
+        return {
+            "student": {
+                "student_id": student.id,
+                "name": student.name,
+                "created_at": student.created_at,
+                "last_seen_at": student.last_seen_at,
+            },
+            "stats": {
+                "session_count": len(live_sessions),
+                "deleted_session_count": len(sessions) - len(live_sessions),
+                "turn_count": turn_count,
+                "task_count": len({
+                    x["task"] for x in live_sessions if x["task"]
+                }),
+            },
+            "sessions": sessions,
+        }
+
+
+async def teacher_session_detail(session_id: int) -> dict | None:
+    """会话详情：逐条消息 + 每轮判定留痕（PRD A20 / A25 的教师侧视图）。"""
+    async with db_session.SessionFactory() as db:
+        s = await db.get(ChatSession, session_id)
+        if s is None:
+            return None
+        student = await db.get(Student, s.student_id)
+        msgs = (
+            await db.exec(
+                select(Message).where(Message.session_id == session_id).order_by(col(Message.id))
+            )
+        ).all()
+        return {
+            "session": {
+                "id": s.id,
+                "student_id": s.student_id,
+                "student_name": student.name if student else "",
+                "title": s.title,
+                "state": s.state,
+                "wrong_streak": s.wrong_streak,
+                "correct_streak": s.correct_streak,
+                "task": s.task,
+                "core_confusion": s.core_confusion,
+                "summary": s.summary,
+                "created_at": s.created_at,
+                "updated_at": s.updated_at,
+                "deleted_at": s.deleted_at,
+            },
+            "messages": [
+                {
+                    "id": m.id,
+                    "role": m.role,
+                    "content": m.content,
+                    "agent": m.agent,
+                    "intent": m.intent,
+                    "verdict": m.verdict,
+                    "confidence": m.confidence,
+                    "core_confusion": m.core_confusion,
+                    "state_before": m.state_before,
+                    "state_after": m.state_after,
+                    "guard_hit": m.guard_hit,
+                    "latency_ms": m.latency_ms,
+                    "created_at": m.created_at,
+                }
+                for m in msgs
+            ],
+        }
+
+
+async def hard_delete_session(session_id: int) -> bool:
+    """真正的清除：消息与会话一起删除，不可恢复。仅教师端调用。"""
+    async with db_session.SessionFactory() as db:
+        s = await db.get(ChatSession, session_id)
+        if s is None:
+            return False
+        await db.exec(delete(Message).where(col(Message.session_id) == session_id))
+        await db.delete(s)
+        await db.commit()
+        return True
+
+
+async def hard_delete_student(student_id: int) -> bool:
+    """合规删除（PRD 13.4）：该生全部会话与消息一并清除。"""
+    async with db_session.SessionFactory() as db:
+        student = await db.get(Student, student_id)
+        if student is None:
+            return False
+        session_ids = (
+            await db.exec(select(col(ChatSession.id)).where(ChatSession.student_id == student_id))
+        ).all()
+        if session_ids:
+            await db.exec(delete(Message).where(col(Message.session_id).in_(session_ids)))
+            await db.exec(delete(ChatSession).where(ChatSession.student_id == student_id))
+        await db.delete(student)
+        await db.commit()
+        return True
+
+
+async def export_rows() -> list[dict]:
+    """导出用扁平表：一行一条消息，带学生、会话与判定留痕。"""
+    async with db_session.SessionFactory() as db:
+        rows = (
+            await db.exec(
+                select(Message, ChatSession, Student)
+                .join(ChatSession, col(Message.session_id) == col(ChatSession.id))
+                .join(Student, col(ChatSession.student_id) == col(Student.id))
+                .order_by(col(Message.id))
+            )
+        ).all()
+        return [
+            {
+                "student_name": st.name,
+                "student_id": st.id,
+                "session_id": se.id,
+                "session_title": se.title,
+                "session_deleted": se.deleted_at is not None,
+                "message_id": m.id,
+                "role": m.role,
+                "agent": m.agent,
+                "intent": m.intent,
+                "verdict": m.verdict,
+                "confidence": m.confidence,
+                "core_confusion": m.core_confusion or "",
+                "state_before": m.state_before,
+                "state_after": m.state_after,
+                "guard_hit": int(m.guard_hit),
+                "latency_ms": m.latency_ms,
+                "content": m.content,
+                "created_at": m.created_at.isoformat(),
+            }
+            for m, se, st in rows
+        ]
 
 
 # ---------- 消息 ----------
