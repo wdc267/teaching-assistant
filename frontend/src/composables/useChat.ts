@@ -54,6 +54,40 @@ export async function switchSession(id: number): Promise<void> {
   store.messages = detail.messages.map((m) => ({ ...m }))
 }
 
+/** 删除自己的会话：库里保留，只是对学生隐藏（软删除）。 */
+export async function deleteSession(id: number): Promise<void> {
+  if (store.activeSessionId === id) {
+    controller?.abort()
+    controller = null
+    store.streaming = false
+  }
+  try {
+    await api.deleteSession(id)
+  } catch {
+    store.error = '删除失败，请重试'
+    return
+  }
+  store.sessions = store.sessions.filter((s) => s.id !== id)
+  if (store.activeSessionId !== id) return
+
+  // 删掉的是当前会话：切到剩下的最近一条，没有就新开一条
+  resetChat()
+  store.activeSessionId = null
+  if (store.sessions.length > 0) {
+    await switchSession(store.sessions[0].id)
+  } else {
+    await newSession()
+  }
+}
+
+export async function loadOverview(): Promise<void> {
+  try {
+    store.overview = await api.overview()
+  } catch {
+    store.error = '学习情况加载失败'
+  }
+}
+
 export async function newSession(): Promise<void> {
   controller?.abort()
   controller = null

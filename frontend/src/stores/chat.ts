@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import type { ChatMessage, SessionSummary, Student } from '../api/client'
+import type { ChatMessage, SessionSummary, Student, StudentOverview } from '../api/client'
 
 export interface UiMessage extends ChatMessage {
   pending?: boolean
@@ -14,6 +14,8 @@ export const store = reactive({
   streaming: false,
   error: '' as string,
   drawerOpen: false,
+  overviewOpen: false,
+  overview: null as StudentOverview | null,
 })
 
 let localId = -1

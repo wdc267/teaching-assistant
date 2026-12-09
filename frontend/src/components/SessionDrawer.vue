@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { SessionSummary } from '../api/client'
 import { store } from '../stores/chat'
-import { newSession, switchSession } from '../composables/useChat'
+import { deleteSession, newSession, switchSession } from '../composables/useChat'
 
 const groups = computed(() => {
   const today: SessionSummary[] = []
@@ -38,6 +38,12 @@ function relative(iso: string): string {
   if (diffH < 24) return `${diffH} 小时前`
   return new Date(iso).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
 }
+
+async function confirmDelete(s: SessionSummary): Promise<void> {
+  const ok = window.confirm(`删除「${s.title}」？\n\n这会清空你在这条对话里的上下文，重新开始。`)
+  if (!ok) return
+  await deleteSession(s.id)
+}
 </script>
 
 <template>
@@ -51,17 +57,38 @@ function relative(iso: string): string {
         </p>
         <template v-for="group in groups" :key="group.label">
           <div class="session-group-label">{{ group.label }}</div>
-          <button
+          <div
             v-for="s in group.items"
             :key="s.id"
-            class="session-item"
+            class="session-row"
             :class="{ active: s.id === store.activeSessionId }"
-            :title="s.title"
-            @click="switchSession(s.id)"
           >
-            {{ s.title }}
-            <span class="sr-only">{{ relative(s.updated_at) }}</span>
-          </button>
+            <button
+              class="session-item"
+              :class="{ active: s.id === store.activeSessionId }"
+              :title="s.title"
+              @click="switchSession(s.id)"
+            >
+              {{ s.title }}
+              <span class="sr-only">{{ relative(s.updated_at) }}</span>
+            </button>
+            <button
+              class="session-del"
+              :aria-label="`删除会话 ${s.title}`"
+              title="删除会话"
+              @click.stop="confirmDelete(s)"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
         </template>
       </div>
     </div>

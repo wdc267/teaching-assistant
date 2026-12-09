@@ -124,6 +124,91 @@ async def rename_session(session_id: int, title: str) -> None:
             await db.commit()
 
 
+async def soft_delete_session(session_id: int) -> bool:
+    """学生可见范围内删除会话：置 deleted_at，消息与统计仍留在库里。
+
+    真正的清除只能由教师端执行（PRD 13.4 / B5.2），学生侧不提供硬删除。
+    """
+    async with db_session.SessionFactory() as db:
+        s = await db.get(ChatSession, session_id)
+        if s is None or s.deleted_at is not None:
+            return False
+        s.deleted_at = _now()
+        await db.commit()
+        return True
+
+
+# ---------- 个人中心统计 ----------
+async def student_overview(student_id: int) -> dict:
+    """学生可见的学习概览。
+
+    按 PRD 10.2，不返回 wrong_streak / correct_streak / state 等
+    会让学生感知"被升级/降级"的内部指标，只给正向结果。
+    """
+    async with db_session.SessionFactory() as db:
+        live = ChatSession.student_id == student_id, col(ChatSession.deleted_at).is_(None)
+
+        session_count = int(
+            (await db.exec(select(func.count()).select_from(ChatSession).where(*live))).one()
+        )
+
+        # 轮次 = 学生消息条数；只统计未删除会话
+        turn_count = int(
+            (
+                await db.exec(
+                    select(func.count())
+                    .select_from(Message)
+                    .join(ChatSession, col(Message.session_id) == col(ChatSession.id))
+                    .where(*live, Message.role == "user")
+                )
+            ).one()
+        )
+
+        # 任务数 = 会话上识别出的不同题目数（排除空值）
+        task_count = int(
+            (
+                await db.exec(
+                    select(func.count(func.distinct(col(ChatSession.task)))).where(
+                        *live, col(ChatSession.task).is_not(None), col(ChatSession.task) != ""
+                    )
+                )
+            ).one()
+        )
+
+        # 活跃天数 = 学生消息覆盖的不同日期（按 UTC 日期近似）
+        active_days = int(
+            (
+                await db.exec(
+                    select(func.count(func.distinct(func.date(col(Message.created_at)))))
+                    .select_from(Message)
+                    .join(ChatSession, col(Message.session_id) == col(ChatSession.id))
+                    .where(*live, Message.role == "user")
+                )
+            ).one()
+        )
+
+        recent_tasks = [
+            {"task": t, "last_at": ts}
+            for t, ts in (
+                await db.exec(
+                    select(col(ChatSession.task), func.max(col(ChatSession.updated_at)))
+                    .where(*live, col(ChatSession.task).is_not(None), col(ChatSession.task) != "")
+                    .group_by(col(ChatSession.task))
+                    .order_by(func.max(col(ChatSession.updated_at)).desc())
+                    .limit(5)
+                )
+            ).all()
+        ]
+
+        return {
+            "session_count": session_count,
+            "turn_count": turn_count,
+            "task_count": task_count,
+            "active_days": active_days,
+            "recent_tasks": recent_tasks,
+        }
+
+
 # ---------- 消息 ----------
 async def list_messages(session_id: int, limit: int = 500) -> list[Message]:
     async with db_session.SessionFactory() as db:

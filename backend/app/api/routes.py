@@ -11,11 +11,13 @@ from app.api.deps import get_llm, read_student_id, sign_student_id
 from app.api.schemas import (
     LookupIn,
     MessageOut,
+    RecentTaskOut,
     SendIn,
     SessionDetailOut,
     SessionListOut,
     SessionOut,
     StudentOut,
+    StudentOverviewOut,
 )
 from app.config import get_settings
 from app.db import repo
@@ -40,8 +42,9 @@ def _require_student(token: str | None) -> int:
 
 
 async def _owned_session(session_id: int, student_id: int):
+    """取学生自己的、未被删除的会话。软删除后对学生等同于不存在。"""
     s = await repo.get_session(session_id)
-    if s is None or s.student_id != student_id:
+    if s is None or s.student_id != student_id or s.deleted_at is not None:
         raise HTTPException(status_code=404, detail="session_not_found")
     return s
 
@@ -153,6 +156,34 @@ async def session_detail(
                 created_at=m.created_at,
             )
             for m in msgs
+        ],
+    )
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+async def delete_session(
+    session_id: int,
+    ta_student: str | None = Cookie(default=None),
+) -> Response:
+    """学生删除自己的会话：软删除，数据仍留在库中，只有教师端能真正清除。"""
+    student_id = _require_student(ta_student)
+    await _owned_session(session_id, student_id)
+    await repo.soft_delete_session(session_id)
+    return Response(status_code=204)
+
+
+# ---------- 个人中心 ----------
+@router.get("/me/overview", response_model=StudentOverviewOut)
+async def my_overview(ta_student: str | None = Cookie(default=None)) -> StudentOverviewOut:
+    student_id = _require_student(ta_student)
+    stats = await repo.student_overview(student_id)
+    return StudentOverviewOut(
+        session_count=stats["session_count"],
+        turn_count=stats["turn_count"],
+        task_count=stats["task_count"],
+        active_days=stats["active_days"],
+        recent_tasks=[
+            RecentTaskOut(task=t["task"], last_at=t["last_at"]) for t in stats["recent_tasks"]
         ],
     )
 

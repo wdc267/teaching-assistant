@@ -89,11 +89,26 @@ body {
   letter-spacing: 0.04em;
 }
 
-.session-item {
+.session-row {
   position: relative;
+  display: flex;
+  align-items: center;
+  border-radius: 10px;
+}
+
+.session-row:hover {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.session-row.active {
+  background: #fff;
+}
+
+.session-item {
+  flex: 1 1 auto;
+  min-width: 0;
   text-align: left;
-  width: 100%;
-  padding: 9px 12px 9px 14px;
+  padding: 9px 4px 9px 14px;
   border: none;
   background: transparent;
   border-radius: 10px;
@@ -105,16 +120,11 @@ body {
   white-space: nowrap;
 }
 
-.session-item:hover {
-  background: rgba(255, 255, 255, 0.72);
-}
-
 .session-item.active {
-  background: #fff;
   font-weight: 600;
 }
 
-.session-item.active::before {
+.session-row.active::before {
   content: '';
   position: absolute;
   left: 0;
@@ -123,6 +133,40 @@ body {
   width: 2px;
   border-radius: 2px;
   background: var(--brand);
+}
+
+/* 删除按钮：默认隐藏，悬停或键盘聚焦时出现，避免列表显得拥挤 */
+.session-del {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-right: 6px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #98a2b3;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.session-row:hover .session-del,
+.session-del:focus-visible {
+  opacity: 1;
+}
+
+.session-del:hover {
+  background: rgba(255, 99, 99, 0.12);
+  color: #e25555;
+}
+
+@media (hover: none) {
+  /* 触屏没有 hover，常显 */
+  .session-del {
+    opacity: 0.65;
+  }
 }
 
 .sidebar-empty {
@@ -238,22 +282,103 @@ body {
   font-size: 15px;
   line-height: 1.8;
   box-shadow: 0 2px 10px rgba(30, 40, 80, 0.06);
-  white-space: pre-wrap;
   word-break: break-word;
+  /* 助手气泡是 markdown 渲染结果（<p></p>\n<p></p>），
+     必须用 normal；pre-wrap 会把标签之间的换行当真实换行，段落间距翻倍。 */
+  white-space: normal;
 }
 
+/* 学生消息是纯文本，保留手动换行 */
 .msg.user .bubble {
   border-radius: 16px;
   background: var(--bubble-user);
   box-shadow: 0 2px 10px rgba(30, 40, 80, 0.04);
+  white-space: pre-wrap;
 }
 
-.bubble :deep(p) {
+/* markdown 内容排版。这是全局 CSS，:deep() 在这里无效（只对 scoped 生效），
+   直接写后代选择器即可。 */
+.bubble p {
   margin: 0;
 }
 
-.bubble :deep(p + p) {
+.bubble p + p {
   margin-top: 8px;
+}
+
+.bubble ul,
+.bubble ol {
+  margin: 8px 0 0;
+  padding-left: 1.35em;
+}
+
+.bubble li {
+  margin: 0;
+  line-height: 1.8;
+}
+
+.bubble li + li {
+  margin-top: 4px;
+}
+
+.bubble li > p {
+  margin: 0;
+}
+
+.bubble > :first-child {
+  margin-top: 0;
+}
+
+.bubble > :last-child {
+  margin-bottom: 0;
+}
+
+.bubble h1,
+.bubble h2,
+.bubble h3,
+.bubble h4 {
+  margin: 14px 0 6px;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.bubble h1:first-child,
+.bubble h2:first-child,
+.bubble h3:first-child {
+  margin-top: 0;
+}
+
+.bubble code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92em;
+  background: rgba(43, 52, 69, 0.06);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
+.bubble pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(43, 52, 69, 0.06);
+  overflow-x: auto;
+}
+
+.bubble pre code {
+  background: none;
+  padding: 0;
+}
+
+.bubble blockquote {
+  margin: 8px 0 0;
+  padding-left: 10px;
+  border-left: 3px solid rgba(124, 92, 255, 0.35);
+  color: var(--muted);
+}
+
+.bubble strong {
+  font-weight: 600;
 }
 
 .typing {
@@ -403,6 +528,113 @@ body {
   cursor: not-allowed;
 }
 
+/* ---------- 个人中心 ---------- */
+.overview-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(43, 52, 69, 0.28);
+  backdrop-filter: blur(3px);
+}
+
+.overview-card {
+  width: min(520px, 100%);
+  max-height: 80vh;
+  overflow-y: auto;
+  background: #fff;
+  border-radius: 20px;
+  padding: 22px 24px 26px;
+  box-shadow: 0 20px 70px rgba(40, 50, 90, 0.22);
+}
+
+.overview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.overview-head h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.overview-sub {
+  margin: 22px 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #4a5568;
+}
+
+.overview-empty {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.8;
+  margin: 6px 0;
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+
+.stat-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 6px;
+  border-radius: 14px;
+  background: linear-gradient(160deg, rgba(233, 230, 251, 0.85), rgba(217, 238, 247, 0.75));
+}
+
+.stat-value {
+  font-size: 22px;
+  font-weight: 700;
+  color: #4053c8;
+}
+
+.stat-label {
+  font-size: 12px;
+  color: #5b6475;
+}
+
+.task-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(43, 52, 69, 0.04);
+  font-size: 14px;
+}
+
+.task-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-date {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .error-toast {
   position: fixed;
   left: 50%;
@@ -437,6 +669,9 @@ body {
   }
   .bubble {
     max-width: 85%;
+  }
+  .stat-grid {
+    grid-template-columns: repeat(2, 1fr);
   }
   .chat-scroll,
   .composer-wrap {

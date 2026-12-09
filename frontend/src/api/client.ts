@@ -20,6 +20,19 @@ export interface ChatMessage {
   created_at: string
 }
 
+export interface RecentTask {
+  task: string
+  last_at: string
+}
+
+export interface StudentOverview {
+  session_count: number
+  turn_count: number
+  task_count: number
+  active_days: number
+  recent_tasks: RecentTask[]
+}
+
 export type SseEvent =
   | { event: 'delta'; data: { text: string } }
   | { event: 'reset'; data: { reason: string } }
@@ -62,8 +75,13 @@ export const api = {
 
   createSession: () => request<SessionSummary>('/api/sessions', { method: 'POST' }),
 
+  deleteSession: (id: number) =>
+    request<void>(`/api/sessions/${id}`, { method: 'DELETE' }),
+
   sessionDetail: (id: number) =>
     request<{ session: SessionSummary; messages: ChatMessage[] }>(`/api/sessions/${id}`),
+
+  overview: () => request<StudentOverview>('/api/me/overview'),
 }
 
 export interface SseHandlers {

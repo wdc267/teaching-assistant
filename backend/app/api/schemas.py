@@ -43,3 +43,18 @@ class SessionDetailOut(BaseModel):
 
 class SendIn(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
+
+
+class RecentTaskOut(BaseModel):
+    task: str
+    last_at: datetime
+
+
+class StudentOverviewOut(BaseModel):
+    """个人中心可见指标：只有正向结果，不含内部状态机计数（PRD 10.2）。"""
+
+    session_count: int
+    turn_count: int
+    task_count: int
+    active_days: int
+    recent_tasks: list[RecentTaskOut]

@@ -173,6 +173,97 @@ def test_sessions_are_isolated_per_student(db):
     assert client2.get(f"/api/sessions/{sid1}").status_code == 404
 
 
+def test_session_soft_delete_hides_but_keeps_rows(db):
+    """学生删除会话：列表与详情都不再可见，但数据库里行还在（只有教师能真删）。"""
+    import asyncio
+
+    from app.db import repo
+
+    fake = FakeLLM(script=[answer("incorrect"), answer("incorrect")],
+                   replies=["第一步？", "看输入。"], summaries=[])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "软删"}).json()["active_session_id"]
+
+    for text in ("错1", "错2"):
+        with client.stream("POST", f"/api/sessions/{sid}/messages", json={"content": text}) as r:
+            r.read()
+
+    assert len(client.get("/api/sessions").json()["items"]) == 1
+    assert client.delete(f"/api/sessions/{sid}").status_code == 204
+
+    # 学生视角：列表空、详情 404
+    assert client.get("/api/sessions").json()["items"] == []
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert client.post(f"/api/sessions/{sid}/messages",
+                       json={"content": "还在吗"}).status_code == 404
+
+    # 数据库视角：行与消息都还在，只是 deleted_at 被置位
+    async def look():
+        s = await repo.get_session(sid)
+        return s.deleted_at, len(await repo.list_messages(sid))
+
+    deleted_at, msg_count = asyncio.run(look())
+    assert deleted_at is not None
+    assert msg_count == 4
+
+    # 重复删除：已经不可见 → 404，不报 500
+    assert client.delete(f"/api/sessions/{sid}").status_code == 404
+
+
+def test_cannot_delete_other_students_session(db):
+    fake = FakeLLM()
+    client1 = make_client(fake)
+    sid1 = client1.post("/api/students/lookup", json={"name": "会话主人"}).json()["active_session_id"]
+
+    client2 = make_client(FakeLLM())
+    client2.post("/api/students/lookup", json={"name": "路人"})
+    assert client2.delete(f"/api/sessions/{sid1}").status_code == 404
+
+    # 主人仍能访问
+    assert client1.get(f"/api/sessions/{sid1}").status_code == 200
+
+
+def test_overview_reports_only_positive_metrics(db):
+    """个人中心只给正向结果，不暴露 wrong_streak / correct_streak / state。"""
+    import asyncio
+
+    from app.db import repo
+
+    fake = FakeLLM(
+        script=[answer("incorrect"), answer("correct")],
+        replies=["再想想。", "很好，继续。"],
+        summaries=[],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "概览"}).json()["active_session_id"]
+
+    for text in ("错1", "对了"):
+        with client.stream("POST", f"/api/sessions/{sid}/messages", json={"content": text}) as r:
+            r.read()
+
+    body = client.get("/api/me/overview").json()
+    assert body["session_count"] == 1
+    assert body["turn_count"] == 2
+    assert body["task_count"] == 1
+    assert body["active_days"] == 1
+    assert [t["task"] for t in body["recent_tasks"]] == ["求 1 到 100 的和"]
+    assert set(body) == {"session_count", "turn_count", "task_count", "active_days", "recent_tasks"}
+
+    # 删除会话后不再计入统计
+    assert client.delete(f"/api/sessions/{sid}").status_code == 204
+    after = client.get("/api/me/overview").json()
+    assert (after["session_count"], after["turn_count"], after["task_count"]) == (0, 0, 0)
+
+    # 数据库里状态机计数仍在（教师可见），只是学生接口不给
+    s = asyncio.run(repo.get_session(sid))
+    assert (s.state, s.correct_streak) == ("guide", 1)
+
+
+def test_overview_requires_name(db):
+    client = make_client(FakeLLM())
+    assert client.get("/api/me/overview").status_code == 401
+
+
 def test_history_and_new_session(db):
     fake = FakeLLM(script=[answer("incorrect"), answer("incorrect")],
                    replies=["第一步？", "看输入。"])

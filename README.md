@@ -64,7 +64,7 @@ cd frontend && pnpm dev      # http://localhost:5173，/api 已代理到 8000
 ## 测试
 
 ```bash
-cd backend && python -m pytest            # 76 项
+cd backend && python -m pytest            # 81 项
 cd frontend && pnpm test                  # SSE 解析器
 ```
 
@@ -97,6 +97,8 @@ frontend/src/
 - 同一会话的整轮处理按 `session_id` 串行（进程内锁），并发消息不会丢失计数。
 - 摘要走纯文本通道；模型摘要失败时降级为抽取式压缩，不会静默丢历史。
 - 每轮判定的 `core_confusion` 随消息落库，可按时间回溯卡点迁移。
+- 学生删除会话是**软删除**：置 `sessions.deleted_at`，列表与详情不再可见，数据仍留在库中；真正的清除只由教师端执行。
+- 个人中心只展示正向指标（提问次数、练习题目数、学习天数、对话数），不暴露状态机计数。
 - 旧库升级：`init_db()` 启动时自动补列（`sessions.task`、`messages.core_confusion`），无需删库。
 
 ## 常见问题
