@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Cookie, HTTPException, Response
+from sse_starlette.sse import EventSourceResponse
+
+from app.api.deps import get_llm, read_student_id, sign_student_id
+from app.api.schemas import (
+    LookupIn,
+    MessageOut,
+    SendIn,
+    SessionDetailOut,
+    SessionListOut,
+    SessionOut,
+    StudentOut,
+)
+from app.config import get_settings
+from app.db import repo
+from app.domain import constants as C
+from app.services.chat_service import chat_stream
+
+router = APIRouter(prefix="/api")
+settings = get_settings()
+
+
+def normalize_name(raw: str) -> str:
+    """接受 "姓名张三" 或直接输入 "张三"，统一取出姓名部分。"""
+    match = re.match(C.NAME_PATTERN, raw)
+    return (match.group(1) if match else raw).strip()
+
+
+def _require_student(token: str | None) -> int:
+    student_id = read_student_id(token)
+    if student_id is None:
+        raise HTTPException(status_code=401, detail="need_name")
+    return student_id
+
+
+async def _owned_session(session_id: int, student_id: int):
+    s = await repo.get_session(session_id)
+    if s is None or s.student_id != student_id:
+        raise HTTPException(status_code=404, detail="session_not_found")
+    return s
+
+
+# ---------- 学生 ----------
+@router.post("/students/lookup", response_model=StudentOut)
+async def lookup_student(body: LookupIn, response: Response) -> StudentOut:
+    name = normalize_name(body.name)
+    student = await repo.get_or_create_student(name)
+    active = await repo.latest_session(student.id)  # type: ignore[arg-type]
+    if active is None:
+        active = await repo.create_session(student.id, C.DEFAULT_SESSION_TITLE)  # type: ignore[arg-type]
+
+    response.set_cookie(
+        key=settings.cookie_name,
+        value=sign_student_id(student.id),  # type: ignore[arg-type]
+        max_age=settings.cookie_max_age,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return StudentOut(student_id=student.id, name=student.name, active_session_id=active.id)  # type: ignore[arg-type]
+
+
+@router.get("/me", response_model=StudentOut)
+async def me(ta_student: str | None = Cookie(default=None)) -> StudentOut:
+    student_id = _require_student(ta_student)
+    student = await repo.get_student(student_id)
+    if student is None:
+        raise HTTPException(status_code=401, detail="need_name")
+    active = await repo.latest_session(student_id)
+    return StudentOut(
+        student_id=student_id,
+        name=student.name,
+        active_session_id=active.id if active else None,
+    )
+
+
+# ---------- 会话 ----------
+@router.get("/sessions", response_model=SessionListOut)
+async def list_sessions(
+    cursor: str | None = None,
+    limit: int = 20,
+    ta_student: str | None = Cookie(default=None),
+) -> SessionListOut:
+    student_id = _require_student(ta_student)
+    parsed = None
+    if cursor:
+        try:
+            ts_str, sid_str = cursor.split(":", 1)
+            parsed = (float(ts_str), int(sid_str))
+        except ValueError:
+            parsed = None
+
+    rows = await repo.list_sessions(student_id, cursor=parsed, limit=min(limit, 50))
+    items = [
+        SessionOut(
+            id=s.id,  # type: ignore[arg-type]
+            title=s.title,
+            created_at=s.created_at,
+            updated_at=s.updated_at,
+            message_count=n,
+        )
+        for s, n in rows
+    ]
+    next_cursor = None
+    if items and len(items) == min(limit, 50):
+        last = items[-1]
+        ts = last.updated_at.timestamp()
+        next_cursor = f"{ts}:{last.id}"
+    return SessionListOut(items=items, next_cursor=next_cursor)
+
+
+@router.post("/sessions", response_model=SessionOut)
+async def create_session(ta_student: str | None = Cookie(default=None)) -> SessionOut:
+    student_id = _require_student(ta_student)
+    s = await repo.create_session(student_id, C.DEFAULT_SESSION_TITLE)
+    return SessionOut(
+        id=s.id,  # type: ignore[arg-type]
+        title=s.title,
+        created_at=s.created_at,
+        updated_at=s.updated_at,
+        message_count=0,
+    )
+
+
+@router.get("/sessions/{session_id}", response_model=SessionDetailOut)
+async def session_detail(
+    session_id: int,
+    ta_student: str | None = Cookie(default=None),
+) -> SessionDetailOut:
+    student_id = _require_student(ta_student)
+    s = await _owned_session(session_id, student_id)
+    msgs = await repo.list_messages(session_id)
+    return SessionDetailOut(
+        session=SessionOut(
+            id=s.id,  # type: ignore[arg-type]
+            title=s.title,
+            created_at=s.created_at,
+            updated_at=s.updated_at,
+            message_count=len(msgs),
+        ),
+        messages=[
+            MessageOut(
+                id=m.id,  # type: ignore[arg-type]
+                role=m.role,
+                content=m.content,
+                agent=m.agent,
+                created_at=m.created_at,
+            )
+            for m in msgs
+        ],
+    )
+
+
+# ---------- 对话（SSE）----------
+@router.post("/sessions/{session_id}/messages")
+async def send_message(
+    session_id: int,
+    body: SendIn,
+    ta_student: str | None = Cookie(default=None),
+):
+    student_id = _require_student(ta_student)
+    s = await _owned_session(session_id, student_id)
+    llm = get_llm()
+
+    async def event_source():
+        try:
+            async for ev in chat_stream(llm, settings, s, body.content.strip()):
+                yield {
+                    "event": ev["event"],
+                    "data": json.dumps(ev["data"], ensure_ascii=False),
+                }
+        except Exception:  # noqa: BLE001
+            yield {
+                "event": "error",
+                "data": json.dumps({"code": "internal", "retryable": True}),
+            }
+
+    return EventSourceResponse(event_source(), ping=15)
+
+
+@router.get("/health")
+async def health() -> dict:
+    return {"ok": True, "ts": datetime.now(timezone.utc).isoformat()}

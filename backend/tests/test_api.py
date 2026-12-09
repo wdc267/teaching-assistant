@@ -1,0 +1,480 @@
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+
+from fastapi.testclient import TestClient
+
+
+@dataclass
+class FakeLLM:
+    """按队列返回预设判定，生成固定文本。"""
+
+    script: list[dict] = field(default_factory=list)
+    replies: list[str] = field(default_factory=list)
+    summaries: list[str] = field(default_factory=list)
+    judge_calls: int = 0
+    reply_calls: int = 0
+    text_calls: int = 0
+    seen_messages: list[list[dict]] = field(default_factory=list)
+
+    async def chat_json(self, messages, *, model, temperature=0.0, timeout=8.0,
+                        max_tokens: int | None = None) -> dict:
+        self.judge_calls += 1
+        if self.script:
+            return self.script.pop(0)
+        return {"intent": "question", "verdict": None, "task": "",
+                "core_confusion": "", "confidence": 0.9}
+
+    async def chat_text(self, messages, *, model, temperature=0.0, timeout=15.0,
+                        max_tokens: int | None = None) -> str:
+        self.text_calls += 1
+        return self.summaries.pop(0) if self.summaries else "学生正在练习循环累加。"
+
+    async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
+                          max_tokens: int | None = None) -> AsyncIterator[str]:
+        self.reply_calls += 1
+        self.seen_messages.append(messages)
+        text = self.replies.pop(0) if self.replies else "你觉得这一步应该怎么做？"
+        for i in range(0, len(text), 4):
+            yield text[i : i + 4]
+
+
+def make_client(fake: FakeLLM) -> TestClient:
+    from app.api import deps
+    from app.main import app
+
+    deps.set_llm(fake)
+    return TestClient(app)
+
+
+def answer(verdict: str, **extra) -> dict:
+    return {"intent": "answer", "verdict": verdict, "task": "求 1 到 100 的和",
+            "core_confusion": "循环条件写错", "confidence": 0.9, **extra}
+
+
+def test_need_name_before_anything(db):
+    fake = FakeLLM()
+    client = make_client(fake)
+    r = client.get("/api/me")
+    assert r.status_code == 401
+    r = client.get("/api/sessions")
+    assert r.status_code == 401
+
+
+def test_lookup_creates_student_and_cookie(db):
+    fake = FakeLLM()
+    client = make_client(fake)
+    r = client.post("/api/students/lookup", json={"name": "姓名张三"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["name"] == "张三"
+    assert body["active_session_id"]
+
+    # 再次 lookup 复用同一学生
+    r2 = client.post("/api/students/lookup", json={"name": "张三"})
+    assert r2.json()["student_id"] == body["student_id"]
+
+
+def test_full_escalation_flow(db):
+    fake = FakeLLM(
+        script=[
+            answer("incorrect"),   # 第 1 次错 → guide
+            answer("incorrect"),   # 第 2 次错 → strategy
+            answer("incorrect"),   # 持续错 → 仍 strategy
+            answer("correct"),     # 答对 → guide
+            answer("correct"),     # 1
+            answer("correct"),     # 2
+            answer("correct"),     # 3 → encourage
+            answer("incorrect"),   # 答错 → guide
+        ],
+        replies=["再想想第一步？", "先看输入部分。", "还是卡在输入吗？",
+                 "这次对了，下一步？", "继续。", "保持。",
+                 "连续三次正确，很棒，继续下一题。", "换个角度想想？"],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "李四"}).json()["active_session_id"]
+
+    def send(text: str) -> str:
+        with client.stream("POST", f"/api/sessions/{sid}/messages", json={"content": text}) as r:
+            assert r.status_code == 200, r.read()
+            out = []
+            for line in r.iter_lines():
+                if line.startswith("data:"):
+                    out.append(json.loads(line[5:].strip()))
+        return "".join(d.get("text", "") for d in out)
+
+    assert send("答案应该是5") == "再想想第一步？"
+
+    from app.db import repo
+    import asyncio
+
+    async def snap():
+        s = await repo.get_session(sid)
+        return (s.state, s.wrong_streak, s.correct_streak)
+
+    assert asyncio.run(snap()) == ("guide", 1, 0)
+    send("还是不对吧")
+    assert asyncio.run(snap()) == ("strategy", 2, 0)
+    send("再改一下")
+    assert asyncio.run(snap()) == ("strategy", 3, 0)
+    send("哦我懂了")
+    assert asyncio.run(snap()) == ("guide", 0, 1)
+    send("a")
+    assert asyncio.run(snap()) == ("guide", 0, 2)
+    send("b")
+    assert asyncio.run(snap()) == ("encourage", 0, 3)
+    send("c")
+    assert asyncio.run(snap()) == ("encourage", 0, 4)
+    send("还是错了")
+    assert asyncio.run(snap()) == ("guide", 1, 0)
+
+
+def test_plea_for_answer_uses_fixed_text_and_skips_llm(db):
+    fake = FakeLLM(script=[{"intent": "plea_for_answer", "verdict": None}])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "王五"}).json()["active_session_id"]
+
+    with client.stream("POST", f"/api/sessions/{sid}/messages",
+                       json={"content": "给我完整代码"}) as r:
+        text = "".join(
+            json.loads(line[5:].strip()).get("text", "")
+            for line in r.iter_lines() if line.startswith("data:")
+        )
+    assert "无法直接提供完整答案" in text
+    assert fake.reply_calls == 0
+
+
+def test_offtopic_fixed(db):
+    fake = FakeLLM(script=[{"intent": "offtopic", "verdict": None}])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "赵六"}).json()["active_session_id"]
+    with client.stream("POST", f"/api/sessions/{sid}/messages",
+                       json={"content": "今天吃什么"}) as r:
+        text = "".join(
+            json.loads(line[5:].strip()).get("text", "")
+            for line in r.iter_lines() if line.startswith("data:")
+        )
+    assert "信息技术课的学习助手" in text
+
+
+def test_sessions_are_isolated_per_student(db):
+    fake1 = FakeLLM()
+    client1 = make_client(fake1)
+    sid1 = client1.post("/api/students/lookup", json={"name": "甲"}).json()["active_session_id"]
+
+    fake2 = FakeLLM()
+    client2 = make_client(fake2)
+    sid2 = client2.post("/api/students/lookup", json={"name": "乙"}).json()["active_session_id"]
+
+    assert sid1 != sid2
+    # 乙不能访问甲的会话
+    assert client2.get(f"/api/sessions/{sid1}").status_code == 404
+
+
+def test_history_and_new_session(db):
+    fake = FakeLLM(script=[answer("incorrect"), answer("incorrect")],
+                   replies=["第一步？", "看输入。"])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "丙"}).json()["active_session_id"]
+
+    for text in ("错1", "错2"):
+        with client.stream("POST", f"/api/sessions/{sid}/messages", json={"content": text}) as r:
+            r.read()
+
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert len(detail["messages"]) == 4
+    assert detail["session"]["title"] == "错1"
+
+    lst = client.get("/api/sessions").json()
+    assert len(lst["items"]) == 1
+
+    new_id = client.post("/api/sessions").json()["id"]
+    assert new_id != sid
+    assert len(client.get("/api/sessions").json()["items"]) == 2
+
+    # 新会话状态归零
+    from app.db import repo
+    import asyncio
+
+    fresh = asyncio.run(repo.get_session(new_id))
+    assert (fresh.state, fresh.wrong_streak) == ("guide", 0)
+    assert client.get(f"/api/sessions/{new_id}").json()["messages"] == []
+
+
+class FailingLLM(FakeLLM):
+    async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
+                          max_tokens: int | None = None):
+        from app.llm.base import LLMError
+        raise LLMError("upstream down")
+        yield ""  # pragma: no cover
+
+
+def test_generate_failure_persists_nothing(db):
+    """生成失败时不应落库，学生重试不会产生重复的用户消息。"""
+    fake = FailingLLM(script=[answer("incorrect")])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "丁"}).json()["active_session_id"]
+
+    with client.stream("POST", f"/api/sessions/{sid}/messages",
+                       json={"content": "我不太会"}) as r:
+        body = r.read().decode()
+
+    assert "llm_error" in body
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assert detail["messages"] == []
+
+    from app.db import repo
+    import asyncio
+
+    s = asyncio.run(repo.get_session(sid))
+    # 状态未推进，计数未变
+    assert (s.state, s.wrong_streak, s.correct_streak) == ("guide", 0, 0)
+
+
+class LeakyLLM(FakeLLM):
+    """第一次输出泄漏代码，第二次正常。"""
+
+    def __init__(self, script: list[dict] | None = None) -> None:
+        super().__init__(script=script or [])
+        self.calls = 0
+
+    async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
+                          max_tokens: int | None = None):
+        import asyncio
+        self.calls += 1
+        text = "你可以写 print(x) 试试" if self.calls == 1 else "你觉得这一步应该先做什么？"
+        for ch in text:
+            await asyncio.sleep(0)
+            yield ch
+
+
+def test_guard_resets_and_rewrites(db):
+    fake = LeakyLLM(script=[answer("incorrect")])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "戊"}).json()["active_session_id"]
+
+    with client.stream("POST", f"/api/sessions/{sid}/messages",
+                       json={"content": "不会写"}) as r:
+        lines = [l for l in r.iter_lines() if l.startswith("event:")]
+
+    assert any("reset" in l for l in lines)
+    assert fake.calls == 2  # 触发了一次重写
+
+    detail = client.get(f"/api/sessions/{sid}").json()
+    assistant = detail["messages"][-1]
+    assert assistant["role"] == "assistant"
+    assert "print(" not in assistant["content"]
+
+
+def test_judge_unavailable_is_announced_and_not_counted(db):
+    """判定彻底失败时必须明确告知学生，且不推进状态。"""
+
+    class DeadJudgeLLM(FakeLLM):
+        async def chat_json(self, messages, *, model, temperature=0.0, timeout=8.0,
+                            max_tokens: int | None = None) -> dict:
+            from app.llm.base import LLMError
+            raise LLMError("judge down")
+
+    client = make_client(DeadJudgeLLM())
+    sid = client.post("/api/students/lookup", json={"name": "判定失败"}).json()["active_session_id"]
+
+    with client.stream("POST", f"/api/sessions/{sid}/messages",
+                       json={"content": "我不太会"}) as r:
+        body = r.read().decode()
+
+    assert "judge_unavailable" in body
+    assert "这一轮不计入" in body
+
+    from app.db import repo
+    import asyncio
+
+    s = asyncio.run(repo.get_session(sid))
+    assert (s.state, s.wrong_streak, s.correct_streak) == ("guide", 0, 0)
+    assert client.get(f"/api/sessions/{sid}").json()["messages"] == []
+
+
+def test_task_contract_reaches_generation(db):
+    """B1.2：判定器给出的题目要进入生成上下文首行，不能恒为空。"""
+    fake = FakeLLM(
+        script=[{"intent": "answer", "verdict": "correct",
+                 "task": "求 1 到 100 的和", "core_confusion": "累加变量位置",
+                 "confidence": 0.9}],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "题目"}).json()["active_session_id"]
+
+    with client.stream("POST", f"/api/sessions/{sid}/messages",
+                       json={"content": "s应该是5050"}) as r:
+        r.read()
+
+    user_content = fake.seen_messages[-1][-1]["content"]
+    assert "当前任务：求 1 到 100 的和" in user_content
+
+    from app.db import repo
+    import asyncio
+
+    s = asyncio.run(repo.get_session(sid))
+    assert s.task == "求 1 到 100 的和"
+
+
+def test_task_kept_when_turn_does_not_restate_it(db):
+    """本轮判定没识别出题目时，沿用会话里已有的题目，不能被清空。"""
+    fake = FakeLLM(
+        script=[
+            {"intent": "answer", "verdict": "incorrect", "task": "循环求阶乘",
+             "core_confusion": "", "confidence": 0.9},
+            {"intent": "answer", "verdict": "incorrect", "task": "",
+             "core_confusion": "", "confidence": 0.9},
+        ],
+        replies=["先想想初始值。", "再检查循环边界。"],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "沿用"}).json()["active_session_id"]
+
+    for text in ("我做阶乘", "还是不对"):
+        with client.stream("POST", f"/api/sessions/{sid}/messages",
+                           json={"content": text}) as r:
+            r.read()
+
+    assert "当前任务：循环求阶乘" in fake.seen_messages[-1][-1]["content"]
+
+    from app.db import repo
+    import asyncio
+
+    s = asyncio.run(repo.get_session(sid))
+    assert s.task == "循环求阶乘"
+    assert (s.wrong_streak, s.state) == (2, "strategy")
+
+
+def test_core_confusion_is_recorded_per_message(db):
+    """B1.6：卡点逐轮留痕，不只是会话上最新一条。"""
+    fake = FakeLLM(
+        script=[
+            {"intent": "answer", "verdict": "incorrect", "task": "求和",
+             "core_confusion": "第一次卡点", "confidence": 0.9},
+            {"intent": "answer", "verdict": "incorrect", "task": "求和",
+             "core_confusion": "第二次卡点", "confidence": 0.9},
+        ],
+        replies=["再想想。", "换个方向。"],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "留痕"}).json()["active_session_id"]
+
+    for text in ("错1", "错2"):
+        with client.stream("POST", f"/api/sessions/{sid}/messages",
+                           json={"content": text}) as r:
+            r.read()
+
+    from app.db import repo
+    import asyncio
+
+    async def rows():
+        return await repo.list_messages(sid)
+
+    msgs = asyncio.run(rows())
+    user_confusions = [m.core_confusion for m in msgs if m.role == "user"]
+    assert user_confusions == ["第一次卡点", "第二次卡点"]
+
+
+def test_concurrent_same_session_does_not_lose_counts(db):
+    """B1.3：同会话并发两条错误作答必须累计到 wrong=2 并升级。"""
+    import asyncio
+
+    from app.db import repo
+    from app.domain.enums import Intent, Verdict
+    from app.services import chat_service
+
+    class SlowLLM(FakeLLM):
+        async def chat_json(self, messages, *, model, temperature=0.0, timeout=8.0,
+                            max_tokens: int | None = None) -> dict:
+            await asyncio.sleep(0.02)  # 放大竞态窗口
+            return {"intent": "answer", "verdict": "incorrect", "task": "求和",
+                    "core_confusion": "卡点", "confidence": 0.9}
+
+        async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
+                              max_tokens: int | None = None):
+            self.reply_calls += 1
+            await asyncio.sleep(0.02)
+            yield "再检查一下。"
+
+    fake = SlowLLM()
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "并发"}).json()["active_session_id"]
+
+    from app.config import get_settings
+
+    settings = get_settings()
+
+    async def one_turn(text: str) -> None:
+        s = await repo.get_session(sid)
+        async for _ in chat_service.chat_stream(fake, settings, s, text):
+            pass
+
+    async def both() -> None:
+        await asyncio.gather(one_turn("错A"), one_turn("错B"))
+
+    asyncio.run(both())
+
+    s = asyncio.run(repo.get_session(sid))
+    assert (s.wrong_streak, s.state) == (2, "strategy")
+    assert fake.reply_calls == 2
+
+
+def test_short_reply_is_streamed_without_waiting_for_full_generation(db):
+    """首字延迟：短回复不应攒够 40 字才发，否则学生要等整段生成完。"""
+    import asyncio
+    import time
+
+    class SlowChunkLLM(FakeLLM):
+        async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
+                              max_tokens: int | None = None):
+            self.reply_calls += 1
+            for ch in "你先想想需要什么数据？":  # 11 字，远小于 40
+                await asyncio.sleep(0.12)
+                yield ch
+
+    fake = SlowChunkLLM(script=[answer("incorrect")])
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "首字"}).json()["active_session_id"]
+
+    from app.config import get_settings
+
+    async def first_delta_delay() -> float:
+        from app.db import repo
+        from app.services import chat_service
+
+        s = await repo.get_session(sid)
+        started = time.perf_counter()
+        async for ev in chat_service.chat_stream(fake, get_settings(), s, "不会"):
+            if ev["event"] == "delta":
+                return time.perf_counter() - started
+        return 99.0
+
+    delay = asyncio.run(first_delta_delay())
+    # 全量生成约 11 * 0.12 = 1.32s；首帧必须在时间阈值附近就出来
+    assert delay < 0.8, f"首字延迟 {delay:.2f}s，说明仍在等整段生成"
+
+
+def test_chinese_enum_values_are_normalized():
+    """模型把枚举翻译成中文时必须能兜住（v4-pro 实测会出现）。"""
+    from app.services.judge import parse
+    from app.domain.enums import Intent, Verdict
+
+    r = parse({"intent": "回答", "verdict": "正确", "confidence": 0.9})
+    assert r.intent is Intent.ANSWER
+    assert r.verdict is Verdict.CORRECT
+
+    r = parse({"intent": "提问", "verdict": None})
+    assert r.intent is Intent.QUESTION
+
+
+def test_judge_parses_task_field():
+    from app.services.judge import parse
+
+    r = parse({"intent": "answer", "verdict": "correct", "task": "求 1 到 100 的和"})
+    assert r.task == "求 1 到 100 的和"
+
+    r = parse({"intent": "answer", "verdict": "correct"})
+    assert r.task == ""

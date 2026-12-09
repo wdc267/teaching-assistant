@@ -1,0 +1,156 @@
+"""调度判定（PRD 第 6 节）。
+
+只做一件事：把学生消息 + 上下文交给 LLM，拿到结构化的 (intent, verdict, ...)。
+输出必须经过 schema 校验；失败重试 1 次，仍失败按 uncertain 处理，绝不崩溃。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.config import Settings
+from app.domain.enums import Intent, Verdict
+from app.llm.base import ChatLLM, LLMError
+
+logger = logging.getLogger(__name__)
+
+PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "judge.v1.md"
+_VALID_INTENTS = {i.value for i in Intent}
+_VALID_VERDICTS = {v.value for v in Verdict}
+
+SYSTEM_SUFFIX = (
+    "\n\n# 最终提醒\n"
+    "只输出一行 JSON。intent 和 verdict 必须是英文枚举值 "
+    "(answer/question/offtopic/plea_for_answer/new_task; "
+    "correct/incorrect/uncertain)。"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeResult:
+    intent: Intent
+    verdict: Verdict | None
+    task: str
+    core_confusion: str
+    confidence: float
+    raw_ok: bool = True
+
+    @classmethod
+    def fallback(cls) -> JudgeResult:
+        return cls(
+            intent=Intent.ANSWER,
+            verdict=Verdict.UNCERTAIN,
+            task="",
+            core_confusion="",
+            confidence=0.0,
+            raw_ok=False,
+        )
+
+
+def load_prompt() -> str:
+    return PROMPT_PATH.read_text(encoding="utf-8") + SYSTEM_SUFFIX
+
+
+def build_messages(
+    *,
+    task: str,
+    state: str,
+    core_confusion: str,
+    history: list[dict[str, str]],
+    message: str,
+) -> list[dict[str, str]]:
+    history_text = "\n".join(
+        f"{'学生' if m['role'] == 'user' else '助手'}：{m['content']}" for m in history
+    ) or "（无）"
+    user = (
+        f"当前任务：{task or '（未指定，学生可能刚开始）'}\n"
+        f"当前状态：{state}\n"
+        f"核心困惑：{core_confusion or '（暂无）'}\n"
+        f"最近对话：\n{history_text}\n"
+        f"学生本轮消息：{message}"
+    )
+    return [
+        {"role": "system", "content": load_prompt()},
+        {"role": "user", "content": user},
+    ]
+
+
+# 模型偶尔会翻译枚举值（deepseek-v4-pro 就把 correct 写成"正确"），做一层归一
+_INTENT_ALIASES = {
+    "作答": "answer", "回答": "answer", "答案": "answer",
+    "提问": "question", "问题": "question", "询问": "question",
+    "离题": "offtopic", "无关": "offtopic",
+    "索要答案": "plea_for_answer", "求答案": "plea_for_answer",
+    "新任务": "new_task", "换题": "new_task",
+}
+_VERDICT_ALIASES = {
+    "正确": "correct", "对": "correct",
+    "错误": "incorrect", "不正确": "incorrect", "错": "incorrect",
+    "不确定": "uncertain", "无法判断": "uncertain",
+}
+
+
+def _normalize(value: object, aliases: dict[str, str]) -> str:
+    text = str(value or "").strip().lower()
+    return aliases.get(text, text)
+
+
+def parse(raw: dict) -> JudgeResult:
+    intent = _normalize(raw.get("intent"), _INTENT_ALIASES)
+    if intent not in _VALID_INTENTS:
+        raise ValueError(f"invalid intent: {intent!r}")
+
+    verdict_raw = raw.get("verdict")
+    verdict: Verdict | None = None
+    if intent == Intent.ANSWER.value:
+        verdict_str = _normalize(verdict_raw, _VERDICT_ALIASES)
+        if verdict_str not in _VALID_VERDICTS:
+            # 作答但没给有效 verdict → 按 uncertain 处理（不计数）
+            verdict = Verdict.UNCERTAIN
+        else:
+            verdict = Verdict(verdict_str)
+
+    try:
+        confidence = float(raw.get("confidence") or 0.0)
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    return JudgeResult(
+        intent=Intent(intent),
+        verdict=verdict,
+        task=str(raw.get("task") or "").strip()[:60],
+        core_confusion=str(raw.get("core_confusion") or "")[:100],
+        confidence=max(0.0, min(1.0, confidence)),
+    )
+
+
+async def judge(
+    llm: ChatLLM,
+    settings: Settings,
+    *,
+    task: str,
+    state: str,
+    core_confusion: str,
+    history: list[dict[str, str]],
+    message: str,
+) -> JudgeResult:
+    messages = build_messages(
+        task=task, state=state, core_confusion=core_confusion,
+        history=history, message=message,
+    )
+    for attempt in (1, 2):
+        try:
+            raw = await llm.chat_json(
+                messages,
+                model=settings.judge_model,
+                temperature=settings.judge_temperature,
+                timeout=settings.judge_timeout,
+                max_tokens=settings.judge_max_tokens,
+            )
+            return parse(raw)
+        except (LLMError, ValueError) as exc:
+            logger.warning("judge attempt %s failed: %s", attempt, exc)
+    logger.error("judge failed twice, conversation will not count this turn")
+    return JudgeResult.fallback()

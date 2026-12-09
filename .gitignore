@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+backend/data/
+.pytest_cache/
+
+# Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# 构建产物（由 pnpm build 生成）
+backend/app/static/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
