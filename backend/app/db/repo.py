@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 from sqlalchemy import delete, func
 from sqlmodel import col, select
 
-from app.db.models import ChatSession, Message, Student, utcnow
+from app.db.models import ChatSession, Message, Student, StudentProfile, utcnow
 from app.db import session as db_session
 
 
@@ -96,6 +97,7 @@ async def update_session_state(
     correct_streak: int,
     task: str | None = None,
     core_confusion: str | None = None,
+    task_card: str | None = None,
     title: str | None = None,
 ) -> None:
     async with db_session.SessionFactory() as db:
@@ -109,6 +111,8 @@ async def update_session_state(
             s.task = task
         if core_confusion is not None:
             s.core_confusion = core_confusion
+        if task_card is not None:
+            s.task_card = task_card
         if title is not None:
             s.title = title
         s.updated_at = _now()
@@ -136,6 +140,78 @@ async def soft_delete_session(session_id: int) -> bool:
         s.deleted_at = _now()
         await db.commit()
         return True
+
+
+# ---------- 长期画像（B2.5/B2.6） ----------
+async def profile_rows(
+    student_id: int,
+    *,
+    exclude_session_id: int | None = None,
+    limit_sessions: int = 20,
+) -> list[dict]:
+    """取最近 N 个会话及其判定摘要字段，供 services/memory.build_profile 聚合。
+
+    只查画像需要的五列，不加载消息正文：20 个会话的代码可能很大。
+    删除的会话不计入；当前会话也排除，避免占掉一个窗口名额。
+    """
+    async with db_session.SessionFactory() as db:
+        conditions = [
+            ChatSession.student_id == student_id,
+            col(ChatSession.deleted_at).is_(None),
+        ]
+        if exclude_session_id is not None:
+            conditions.append(ChatSession.id != exclude_session_id)
+        stmt = (
+            select(ChatSession)
+            .where(*conditions)
+            .order_by(col(ChatSession.updated_at).desc(), col(ChatSession.id).desc())
+            .limit(limit_sessions)
+        )
+        sessions = list((await db.exec(stmt)).all())
+        if not sessions:
+            return []
+
+        ids = [s.id for s in sessions]
+        rows = (
+            await db.exec(
+                select(
+                    Message.session_id,
+                    Message.agent,
+                    Message.verdict,
+                    Message.core_confusion,
+                    Message.state_after,
+                ).where(col(Message.session_id).in_(ids))
+            )
+        ).all()
+
+        grouped: dict[int, list[dict]] = {sid: [] for sid in ids}
+        for session_id, agent, verdict, core_confusion, state_after in rows:
+            grouped[session_id].append(
+                {
+                    "agent": agent,
+                    "verdict": verdict,
+                    "core_confusion": core_confusion,
+                    "state_after": state_after,
+                }
+            )
+        return [{"task": s.task, "messages": grouped[s.id]} for s in sessions]
+
+
+async def upsert_profile(student_id: int, profile: dict) -> None:
+    async with db_session.SessionFactory() as db:
+        row = await db.get(StudentProfile, student_id)
+        if row is None:
+            row = StudentProfile(student_id=student_id)
+            db.add(row)
+        row.common_errors = json.dumps(
+            profile.get("common_errors", []), ensure_ascii=False
+        )
+        row.completed_topics = json.dumps(
+            profile.get("completed_topics", []), ensure_ascii=False
+        )
+        row.scaffold_dependency = float(profile.get("scaffold_dependency", 0.0))
+        row.updated_at = _now()
+        await db.commit()
 
 
 # ---------- 个人中心统计 ----------
@@ -427,6 +503,7 @@ async def hard_delete_student(student_id: int) -> bool:
         if session_ids:
             await db.exec(delete(Message).where(col(Message.session_id).in_(session_ids)))
             await db.exec(delete(ChatSession).where(ChatSession.student_id == student_id))
+        await db.exec(delete(StudentProfile).where(StudentProfile.student_id == student_id))
         await db.delete(student)
         await db.commit()
         return True

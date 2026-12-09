@@ -176,6 +176,8 @@ def build_agent_messages(
     summary: str | None,
     history: list[dict[str, str]],
     message: str,
+    task_card: str = "",
+    profile: str = "",
 ) -> list[dict[str, str]]:
     parts = [
         f"当前任务：{task or '（学生尚未说明具体题目）'}",
@@ -183,8 +185,13 @@ def build_agent_messages(
         f"核心困惑：{core_confusion or '（暂无）'}",
         f"本会话最初的问题：{first_question or '（本轮即为第一问）'}",
     ]
+    # 长期画像只在会话首个教学轮由编排层传入；任务卡每轮都有（可能为空）
+    if profile:
+        parts.append(profile)
     if summary:
         parts.append(f"会话摘要：{summary}")
+    if task_card:
+        parts.append(f"任务卡：\n{task_card}")
     parts.append(f"最近对话：\n{render_history(history)}")
     parts.append(f"学生本轮消息：{message}")
 

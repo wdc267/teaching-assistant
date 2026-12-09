@@ -34,6 +34,8 @@ class GenRequest:
     summary: str | None
     history: list[dict[str, str]]
     message: str
+    task_card: str = ""
+    profile: str = ""
 
 
 @lru_cache
@@ -55,6 +57,8 @@ def build_messages(req: GenRequest) -> list[dict[str, str]]:
         summary=req.summary,
         history=req.history,
         message=req.message,
+        task_card=req.task_card,
+        profile=req.profile,
     )
 
 

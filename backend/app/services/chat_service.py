@@ -20,16 +20,25 @@ from app.config import Settings
 from app.db import repo
 from app.db.models import ChatSession
 from app.domain import constants as C
-from app.domain.enums import Intent, Owner, State
+from app.domain.enums import Intent, Owner, State, Verdict
 from app.domain.state_machine import Decision, DecisionInput, transition
 from app.llm.base import ChatLLM, LLMError
-from app.services import guard
+from app.services import guard, memory
 from app.services.agents import GenRequest, stream_reply
 from app.services.context import build_context, first_user_message, make_title
 from app.services.judge import JudgeResult, judge
 from app.services.summary import maybe_summarize, summary_coverage
 
 logger = logging.getLogger(__name__)
+
+# 系统兜底话术不是教学引导，不能写进任务卡的「已给引导」
+_SCRIPTED_TEXTS = {
+    C.TEXT_GUARD_FALLBACK,
+    C.TEXT_LLM_ERROR,
+    C.TEXT_PLEA_FOR_ANSWER,
+    C.TEXT_OFFTOPIC,
+    C.TEXT_JUDGE_UNAVAILABLE,
+}
 
 GUARD_RETRY_NOTE = (
     "\n\n【系统约束】你上一次的回复包含代码或答案内容，已被拦截。"
@@ -94,6 +103,7 @@ async def _persist_assistant(
     latency_ms: int,
     task: str | None = None,
     core_confusion: str | None = None,
+    task_card: str | None = None,
 ) -> None:
     await repo.add_message(
         session_id,
@@ -112,6 +122,7 @@ async def _persist_assistant(
         correct_streak=d.correct_streak,
         task=task,
         core_confusion=core_confusion,
+        task_card=task_card,
     )
 
 
@@ -165,15 +176,25 @@ async def run_turn(
     settings: Settings,
     session: ChatSession,
     message: str,
-) -> tuple[JudgeResult, Decision, GenRequest | None]:
+) -> tuple[JudgeResult, Decision, GenRequest | None, dict, dict | None]:
     """第一步：判定 + 转移。返回后续生成所需的信息。
 
     注意：这里**不落库**。学生消息由 chat_stream 在确认能生成回复后再写，
     避免"判定成功、生成失败"时历史里留下一条没有回复的用户消息，
     导致学生重试后出现重复消息。
+
+    返回值依次为：判定、状态决策、生成请求（固定话术时为 None）、
+    合并后的任务卡、长期画像（仅会话首个教学轮计算，否则为 None）。
     """
     messages = await repo.list_messages(session.id)  # type: ignore[arg-type]
     history = _history_dicts(messages)
+    first_turn = not messages
+    # 「首个教学轮」而非严格首条消息：若首条是固定话术（索要答案/离题），
+    # 画像仍应在第一次真正生成时注入，否则这个会话永远拿不到长期背景。
+    first_teaching_turn = not any(
+        m.role == "assistant" and m.agent in {"guide", "strategy", "encourage"}
+        for m in messages
+    )
     # 窗口起点 = 摘要覆盖条数（PRD 8.3.3 边界同源）；判定的生成共用同一份窗口
     ctx = build_context(
         history, settings, covered=summary_coverage(session.summary)
@@ -194,6 +215,31 @@ async def run_turn(
     # 判定器给出的题目优先；本轮没识别出题目时沿用会话里已有的
     task = jr.task or session.task or ""
 
+    # 任务卡（附录 B2.4）：不额外调模型，从判定结果确定性合并。
+    # 生成侧注入的是「本轮之前」的卡片：本轮的 task/core_confusion 已单独注入，
+    # 放进卡片只会重复；本轮信息在生成结束后一并落库，供下一轮使用。
+    previous_card = memory.load_card(session.task_card)
+    # 只有「明确换了新题且识别出了新题目」才重置；一句含糊的"下一题"不清空旧卡
+    reset_card = first_turn or (
+        jr.intent is Intent.NEW_TASK
+        and bool(jr.task)
+        and jr.task != (session.task or "")
+    )
+    card = memory.merge_judge(
+        previous_card,
+        task=task,
+        confirmed=jr.confirmed if jr.verdict is Verdict.CORRECT else "",
+        blocker=(
+            jr.core_confusion
+            if jr.verdict is Verdict.INCORRECT or jr.intent is Intent.QUESTION
+            else ""
+        ),
+        student_question=message if jr.intent is Intent.QUESTION else "",
+        solved=jr.verdict is Verdict.CORRECT,
+        reset=reset_card,
+    )
+    visible_card = memory.empty_card() if reset_card else previous_card
+
     before = State(session.state)
     decision = transition(
         DecisionInput(
@@ -207,6 +253,18 @@ async def run_turn(
         correct_threshold=settings.correct_threshold,
     )
 
+    # 长期画像（附录 B2.5/B2.6）：只在该会话第一个真正生成的教学轮计算并注入。
+    # 固定话术轮不计算，留给下一次真正生成；判定不可用轮同样不计算。
+    profile = None
+    if first_teaching_turn and jr.raw_ok and not decision.is_fixed:
+        profile = memory.build_profile(
+            await repo.profile_rows(
+                session.student_id,  # type: ignore[arg-type]
+                exclude_session_id=session.id,
+                limit_sessions=memory.PROFILE_SESSION_WINDOW,
+            )
+        )
+
     req = None
     if not decision.is_fixed:
         req = GenRequest(
@@ -218,8 +276,10 @@ async def run_turn(
             summary=session.summary,
             history=ctx.window,
             message=message,
+            task_card=memory.render_card(visible_card),
+            profile=memory.render_profile(profile),
         )
-    return jr, decision, req
+    return jr, decision, req, card, profile
 
 
 def fixed_text(intent: Intent) -> str:
@@ -262,7 +322,7 @@ async def _chat_stream_locked(
         session = fresh
     before = State(session.state)
 
-    jr, decision, req = await run_turn(llm, settings, session, message)
+    jr, decision, req, card, profile = await run_turn(llm, settings, session, message)
 
     # 判定服务不可用：不能静默按 uncertain 继续，否则学生会以为系统正常
     if not jr.raw_ok:
@@ -281,6 +341,7 @@ async def _chat_stream_locked(
             session_id, text=text, d=decision,
             guard_hit=False, latency_ms=int((time.perf_counter() - started) * 1000),
             task=jr.task or None, core_confusion=jr.core_confusion or None,
+            task_card=memory.dump_card(card),
         )
         yield {"event": "done", "data": {}}
         return
@@ -319,6 +380,8 @@ async def _chat_stream_locked(
                 summary=req.summary,
                 history=req.history,
                 message=req.message + GUARD_RETRY_NOTE,
+                task_card=req.task_card,
+                profile=req.profile,
             )
             async for kind, payload in _generate(llm, settings, retry_req):
                 if kind == "delta":
@@ -337,13 +400,21 @@ async def _chat_stream_locked(
     final_text = "".join(collected).strip() or C.TEXT_LLM_ERROR
     latency = int((time.perf_counter() - started) * 1000)
 
+    # 从本轮回复补充「已给引导」与「当前疑问」（附录 B2.4）。
+    # 兜底话术不是教学引导，不能变成下一轮的"已给引导"。
+    if final_text not in _SCRIPTED_TEXTS:
+        card = memory.merge_reply(card, agent=decision.owner.value, text=final_text)
+
     # 一次写入（不逐 token 写库，PRD 13.3 写竞争）；先写学生消息保证 id 顺序
     await _persist_user(session_id, message, jr, before)
     await _persist_assistant(
         session_id, text=final_text, d=decision,
         guard_hit=guard_hit, latency_ms=latency,
         task=jr.task or None, core_confusion=jr.core_confusion or None,
+        task_card=memory.dump_card(card),
     )
+    if profile is not None:
+        await repo.upsert_profile(session.student_id, profile)
 
     # 首条消息生成标题
     if session.title == C.DEFAULT_SESSION_TITLE:

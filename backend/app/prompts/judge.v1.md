@@ -12,7 +12,8 @@
 1. intent：学生这句话属于哪一类
 2. verdict（仅 intent=answer 时输出，否则为 null）
 3. core_confusion：不超过100字概括学生此刻真正的卡点
-4. task：学生当前在做的题目，用一句话概括（不超过40字）。
+4. task：学生当前在做的题目，用一句话概括（不超过40字）
+5. confirmed（仅 verdict=correct 时输出，否则为空字符串 ""）：用不超过30字概括学生本轮确认/答对了什么，例如"知道循环要先初始化累加变量"。只写认知层面，不要包含具体数值、代码或最终答案。
 
 # task 判定
 - 学生首次描述题目、或明确换了新题（intent=new_task，或直接给出新题目）时，结合本轮消息与最近对话写出题目。
@@ -49,4 +50,4 @@ intent 与 verdict 的取值必须是下列**英文枚举值**，不得翻译成
 - intent ∈ answer | question | offtopic | plea_for_answer | new_task
 - verdict ∈ correct | incorrect | uncertain | null
 
-{"intent":"answer","verdict":"correct","task":"求1到100的和","core_confusion":"...","confidence":0.9}
+{"intent":"answer","verdict":"correct","task":"求1到100的和","core_confusion":"...","confirmed":"知道要先初始化累加变量","confidence":0.9}

@@ -46,6 +46,7 @@ SessionFactory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commi
 # 否则升级后 SELECT 会报 "no such column"。全部可空，补列是纯增量操作。
 _ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("sessions", "task", "VARCHAR(60)"),
+    ("sessions", "task_card", "TEXT"),
     ("messages", "core_confusion", "VARCHAR(100)"),
 ]
 

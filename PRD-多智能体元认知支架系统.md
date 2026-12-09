@@ -261,12 +261,20 @@ user:
   当前状态：{state}
   核心困惑：{core_confusion}
   本会话最初的问题：{首条学生消息，≤200字}        ← 永不压缩
+  长期背景：{跨会话画像，仅首个教学轮注入}          ← 每会话最多一次
   会话摘要：{有则注入，≤300字，含已压缩条数}       ← 有损
+  任务卡：{已确认/卡点/已给引导/当前疑问}          ← 截至上一轮的任务记忆
   最近对话：{摘要覆盖边界之后的原文；超长单条已截断，超预算时旧助手回复压首句}
   学生本轮消息：{message}                        ← 永不压缩
 ```
 
 「本会话最初的问题」与「学生本轮消息」是**两个独立字段，不参与任何压缩**。前者保证一节课下来学生始终不会被问"你一开始想问什么"；后者保证本轮请求绝不会因为裁剪而丢失（对应 s08 中 `active_request` 单独传递的做法）。
+
+**记忆层的注入边界**（附录 B2.4–B2.6）：
+
+- **任务卡**每轮注入生成侧，不进判定侧；判定侧已有 `task`/`core_confusion`，重复注入只会增加成本。生成时看到的是**截至上一轮**的卡片，本轮判定结果在回复落库时并入，供下一轮使用。卡片有界：每个列表最多 6 项、每项最多 60 字；会话首轮或「识别出新题目的 `new_task`」时清空，避免跨题污染（含糊的"下一题"不清空）。
+- **长期背景**只在该会话的**首个教学轮**（第一次真正生成回复时）计算并注入一次；若首条消息是索要答案/离题等固定话术，顺延到下一次真正生成。画像只聚合该生**最近 20 个未删除会话**（排除当前会话）的判定摘要字段，更早的数据不参与——窗口本身就是淘汰机制。措辞只含「常见卡点」「已完成题型」，不含依赖度等内部指标，避免学生感知被标记（10.2）。
+- 记忆层不新增 LLM 调用：任务卡从判定/生成结果确定性合并，画像由数据库行聚合。
 
 #### 8.3.2 四步压缩管线
 
@@ -302,15 +310,20 @@ user:
 ```
 students(id, name UNIQUE, created_at, last_seen_at)
 sessions(id, student_id, title, created_at, updated_at, deleted_at,
-         state, wrong_streak, correct_streak, task, core_confusion, summary)
+         state, wrong_streak, correct_streak, task, core_confusion, summary,
+         task_card)
 messages(id, session_id, role, agent, content, intent, verdict, confidence,
          core_confusion, state_before, state_after,
          guard_hit, latency_ms, created_at)
+student_profiles(student_id PK, common_errors, completed_topics,
+                 scaffold_dependency, updated_at)
 ```
 
 说明：
 - `sessions.task` 存判定器给出的题目描述（≤60 字），每轮按"本轮识别值优先、否则沿用旧值"更新，供生成侧与判定侧使用。
 - `sessions.summary` 的语义是「最近对话窗口**之前**那段历史的压缩」，不是整段会话的概览。正文带「（已压缩 N 条早期消息）」前缀，`N` 即窗口起点；窗口内的消息始终以原文注入，不得与摘要重复注入。无前缀的旧摘要按 `N=0` 处理：窗口多带一段原文，不会丢史。首问不复用此字段——由 `messages` 中该会话的第一条 `role=user` 消息实时读取，因此摘要把首问压缩掉也不影响首问的可用性。
+- `sessions.task_card` 是 JSON 字符串：`{task, confirmed[], blockers[], given_hints[], open_question}`。它是**任务记忆**，与 `summary`（历史压缩）职责分离；列表有界（6 项 × 60 字）。识别出新题目的 `new_task` 时重置；答对时最近一个卡点移入 `confirmed`（`已解决：...`）并清空当前疑问，避免已解决的卡点一直留在列表里。
+- `student_profiles` 是**长期画像**，只保存最近 20 个会话的聚合结果（常见卡点频次、已完成题型、策略轮次占比），不保存原文；`updated_at` 由每个会话首个教学轮重算时刷新。`scaffold_dependency` 仅供教研/教师端统计，不进入 prompt。
 - `messages.core_confusion` 逐轮记录当轮卡点，**不只保留会话上最新一条**，教研可回溯一个学生一节课内的卡点迁移。
 - 上下文压缩不改变任何持久化数据：四步管线只作用于「发给模型的那一份」，库里的消息永远完整（这也是教师端能还原完整对话的前提）。
 - `tokens_in/tokens_out` 尚未实现（见附录 B5.3）。
@@ -347,7 +360,8 @@ messages(id, session_id, role, agent, content, intent, verdict, confidence,
    - 学生首次描述题目、或明确换题时，结合本轮消息与最近对话写出题目
    - 本轮没提到题目且对话里已有题目时，沿用最近的题目
    - 确实无法确定时输出空字符串，不要编造
-5. reason 与 confidence
+5. confirmed（仅 verdict=correct 时输出，否则为空字符串）：用不超过30字概括学生本轮确认/答对了什么，例如"知道循环要先初始化累加变量"。只写认知层面，不要包含具体数值、代码或最终答案
+6. reason 与 confidence
 
 # 判定原则
 - 只判断"当前任务的下一步关键点"，不要求整道题一次做对
@@ -359,7 +373,8 @@ messages(id, session_id, role, agent, content, intent, verdict, confidence,
 # 输出格式
 仅输出一行合法 JSON，不要 markdown 代码块，不要任何解释：
 {"intent":"answer","verdict":"correct","task":"求1到100的和",
- "core_confusion":"...","reason":"...","confidence":0.9}
+ "core_confusion":"...","confirmed":"知道要先初始化累加变量",
+ "reason":"...","confidence":0.9}
 ```
 
 ### 9.2 引导智能体提示词（在原文基础上修订）
@@ -383,6 +398,7 @@ messages(id, session_id, role, agent, content, intent, verdict, confidence,
 
 # 通用输出要求
 - 严格结合主控智能体传递的学习者核心困惑生成问题
+- 如果上下文给出「任务卡」，不要重复「已给引导」中已经问过的方向，也不要重新询问「已确认」的内容；围绕卡点与当前疑问推进，且不要向学生复述任务卡本身
 - 语气像耐心的引导者，不要像老师说教
 - 绝对不能出现"正确的做法是"这类陈述性语句
 - 如果接收到"给我完整代码""直接告诉我答案"之类索求直接答案的内容，直接输出
@@ -427,6 +443,7 @@ messages(id, session_id, role, agent, content, intent, verdict, confidence,
 
 # 通用输出要求
 - 严格结合主控智能体传递的学习者核心困惑生成建议
+- 如果上下文给出「任务卡」，不要重复「已给引导」中已经问过的方向，也不要重新询问「已确认」的内容；围绕卡点与当前疑问推进，且不要向学生复述任务卡本身
 - 每轮对话只提供1-2个引导方向，不要一次性给出所有思路
 - 绝对不能出现"正确的代码是""答案是XX"这类语句
 - 如果接收到"给我完整代码""直接告诉我答案"之类索求直接答案的内容，直接输出
@@ -580,6 +597,9 @@ messages(id, session_id, role, agent, content, intent, verdict, confidence,
 | A32 | 教师硬删除与脱敏导出 | 存在多生数据 | 清除会话 / 删除整生 / 导出 `?anonymize=1` | 会话与消息从库中消失；脱敏导出不含真实姓名、含 `stu_` 哈希 | 脚本+数据核对 |
 | A33 | 首问留存 | 同会话进行到 50 条消息 | 发起下一轮 | 生成上下文含「本会话最初的问题」，且为该会话第一条学生消息原文（可截断至 200 字）；不因摘要或窗口变化而消失 | 脚本 |
 | A34 | 单条超长消息不挤掉历史 | 已有 10 轮对话 | 粘贴 3000 字代码（单条消息） | 其余历史不被挤掉（窗口按摘要覆盖边界装填，不按条数淘汰）；该条消息头尾保留并标注「已截断」 | 脚本 |
+| A38 | 任务卡落库与防重复引导 | 连续两轮错误作答 | 查 `sessions.task_card`，看第二轮生成上下文 | 卡片含 task/blockers/given_hints，列表去重且不超过 6 项；第二轮 prompt 含「任务卡」与上一轮的「已给引导」；答对后 `open_question` 清空 | 脚本 |
+| A39 | 长期画像仅新会话首个教学轮注入 | 已有历史会话且含错误卡点 | 新建会话，连续发两条消息（可先发一条索要答案的固定话术） | 首个真正生成轮 prompt 含「长期背景」与历史卡点，且不含依赖度数字；同会话后续轮 prompt 不再含该段；`student_profiles` 有对应行 | 脚本 |
+| A40 | 画像按最近 20 个会话淘汰 | 该生有 21 个以上历史会话 | 新建会话首轮 | 只聚合最近 20 个未删除会话（排除当前会话）；更早会话的卡点与题型不进入画像、不保留原文 | 脚本 |
 
 ## 13. 非功能约束与依赖
 

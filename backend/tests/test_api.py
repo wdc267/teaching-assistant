@@ -797,3 +797,178 @@ def test_judge_parses_task_field():
 
     r = parse({"intent": "answer", "verdict": "correct"})
     assert r.task == ""
+
+
+def test_task_card_is_merged_persisted_and_injected(db):
+    """B2.4：任务卡落库，下一轮生成能看到已给引导，避免重复提问。"""
+    import asyncio
+    import json
+
+    from app.config import get_settings
+    from app.db import repo
+    from app.services import chat_service
+
+    fake = FakeLLM(
+        script=[
+            answer("incorrect", core_confusion="累加变量在循环内被重置"),
+            answer("correct", confirmed="知道要先初始化累加变量"),
+        ],
+        replies=[
+            "先想一想累加变量应该放在循环前还是循环里？你觉得呢？",
+            "很好，你抓住了初始化的位置。接下来想想循环条件。",
+        ],
+    )
+    client = make_client(fake)
+    sid = client.post("/api/students/lookup", json={"name": "任务卡"}).json()["active_session_id"]
+
+    async def converse():
+        s = await repo.get_session(sid)
+        for text in ["求 1 到 100 的和怎么写？", "我把 s=0 放在循环里了"]:
+            assert s is not None
+            async for _ in chat_service.chat_stream(fake, get_settings(), s, text):
+                pass
+            s = await repo.get_session(sid)
+        return s
+
+    session = asyncio.run(converse())
+    card = json.loads(session.task_card)
+    assert card["task"] == "求 1 到 100 的和"
+    # 第二轮答对后，最近一个卡点移入 confirmed；第一轮的问题也已解决
+    assert card["blockers"] == []
+    assert card["confirmed"] == [
+        "知道要先初始化累加变量",
+        "已解决：累加变量在循环内被重置",
+    ]
+    assert card["given_hints"][0] == "先想一想累加变量应该放在循环前还是循环里？"
+    assert card["open_question"] == ""
+
+    first_prompt = fake.seen_messages[0][-1]["content"]
+    assert "任务卡：" not in first_prompt
+    second_prompt = fake.seen_messages[1][-1]["content"]
+    assert "任务卡：" in second_prompt
+    assert "已给引导：先想一想累加变量应该放在循环前还是循环里？" in second_prompt
+    assert "已知卡点：累加变量在循环内被重置" in second_prompt
+
+
+def test_profile_is_injected_only_on_new_session_first_turn(db):
+    """B2.5/B2.6：长期画像只在新会话首轮注入一次，且只聚合最近会话。"""
+    import asyncio
+
+    from app.config import get_settings
+    from app.db import repo
+    from app.db import session as db_session
+    from app.db.models import StudentProfile
+    from app.services import chat_service
+
+    fake = FakeLLM()
+    client = make_client(fake)
+    lookup = client.post("/api/students/lookup", json={"name": "画像"}).json()
+    student_id = lookup["student_id"]
+
+    async def seed_previous() -> int:
+        old = await repo.create_session(student_id)
+        await repo.update_session_state(
+            old.id,
+            state="guide",
+            wrong_streak=0,
+            correct_streak=0,
+            task="求 1 到 100 的和",
+        )
+        await repo.add_message(
+            old.id,
+            role="user",
+            content="我写错了",
+            intent="answer",
+            verdict="incorrect",
+            core_confusion="循环边界写错",
+        )
+        await repo.add_message(
+            old.id,
+            role="assistant",
+            content="再想想。",
+            agent="strategy",
+            state_after="strategy",
+        )
+        return old.id
+
+    asyncio.run(seed_previous())
+    new_sid = client.post("/api/sessions").json()["id"]
+
+    async def turn(text: str) -> None:
+        s = await repo.get_session(new_sid)
+        assert s is not None
+        async for _ in chat_service.chat_stream(fake, get_settings(), s, text):
+            pass
+
+    asyncio.run(turn("第二节课，循环怎么学？"))
+    first_prompt = fake.seen_messages[-1][-1]["content"]
+    assert "长期背景" in first_prompt
+    assert "循环边界写错" in first_prompt
+    assert "依赖" not in first_prompt
+
+    asyncio.run(turn("那我先写 s=0"))
+    second_prompt = fake.seen_messages[-1][-1]["content"]
+    assert "长期背景" not in second_prompt
+
+    async def profile_row():
+        async with db_session.SessionFactory() as db:
+            return await db.get(StudentProfile, student_id)
+
+    row = asyncio.run(profile_row())
+    assert row is not None
+    assert "循环边界写错" in row.common_errors
+    assert row.scaffold_dependency == 1.0
+
+
+def test_profile_is_delayed_past_fixed_first_turn(db):
+    """首条是固定话术时，画像顺延到第一次真正生成，而不是丢掉。"""
+    import asyncio
+
+    from app.config import get_settings
+    from app.db import repo
+    from app.services import chat_service
+
+    fake = FakeLLM(
+        script=[
+            {"intent": "plea_for_answer", "verdict": None, "task": "",
+             "core_confusion": "", "confidence": 0.9},
+            {"intent": "question", "verdict": None, "task": "",
+             "core_confusion": "", "confidence": 0.9},
+        ],
+    )
+    client = make_client(fake)
+    lookup = client.post("/api/students/lookup", json={"name": "顺延画像"}).json()
+    student_id = lookup["student_id"]
+
+    async def seed_previous() -> None:
+        old = await repo.create_session(student_id)
+        await repo.update_session_state(
+            old.id, state="guide", wrong_streak=0, correct_streak=0,
+            task="打印九九乘法表",
+        )
+        await repo.add_message(
+            old.id, role="user", content="写错了", intent="answer",
+            verdict="incorrect", core_confusion="变量作用域没搞清",
+        )
+
+    asyncio.run(seed_previous())
+    new_sid = client.post("/api/sessions").json()["id"]
+
+    async def turn(text: str) -> None:
+        s = await repo.get_session(new_sid)
+        assert s is not None
+        async for _ in chat_service.chat_stream(fake, get_settings(), s, text):
+            pass
+
+    # 第一轮是固定话术：不生成，也没有画像注入
+    asyncio.run(turn("给我完整代码"))
+    assert fake.seen_messages == []
+
+    # 第一次真正生成：画像在这里注入
+    asyncio.run(turn("那我该从哪一步开始？"))
+    assert "长期背景" in fake.seen_messages[-1][-1]["content"]
+    assert "变量作用域没搞清" in fake.seen_messages[-1][-1]["content"]
+
+    # 之后不再注入
+    asyncio.run(turn("我先试试"))
+    assert "长期背景" not in fake.seen_messages[-1][-1]["content"]

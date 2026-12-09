@@ -31,10 +31,27 @@ class ChatSession(SQLModel, table=True):
     task: str | None = Field(default=None, max_length=60)
     core_confusion: str | None = Field(default=None, max_length=200)
     summary: str | None = Field(default=None, max_length=1000)
+    # 结构化任务卡（附录 B2.4）：JSON 字符串，见 services/memory.py
+    task_card: str | None = Field(default=None)
 
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow, index=True)
     deleted_at: datetime | None = Field(default=None)
+
+
+class StudentProfile(SQLModel, table=True):
+    """跨会话长期画像（附录 B2.5/B2.6）。
+
+    只保存聚合结果，不保存原文；数据来源是该生最近 K 个会话。
+    """
+
+    __tablename__ = "student_profiles"
+
+    student_id: int = Field(foreign_key="students.id", primary_key=True)
+    common_errors: str = Field(default="[]")  # JSON list[str]
+    completed_topics: str = Field(default="[]")  # JSON list[str]
+    scaffold_dependency: float = Field(default=0.0)
+    updated_at: datetime = Field(default_factory=utcnow)
 
 
 class Message(SQLModel, table=True):

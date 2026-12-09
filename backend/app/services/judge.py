@@ -35,6 +35,7 @@ class JudgeResult:
     task: str
     core_confusion: str
     confidence: float
+    confirmed: str = ""
     raw_ok: bool = True
 
     @classmethod
@@ -45,6 +46,7 @@ class JudgeResult:
             task="",
             core_confusion="",
             confidence=0.0,
+            confirmed="",
             raw_ok=False,
         )
 
@@ -119,12 +121,20 @@ def parse(raw: dict) -> JudgeResult:
     except (TypeError, ValueError):
         confidence = 0.0
 
+    # 只在答对时接受 confirmed；即便模型违约，也不把错误轮的描述当"已确认"
+    confirmed = (
+        str(raw.get("confirmed") or "").strip()[:40]
+        if verdict is Verdict.CORRECT
+        else ""
+    )
+
     return JudgeResult(
         intent=Intent(intent),
         verdict=verdict,
         task=str(raw.get("task") or "").strip()[:60],
         core_confusion=str(raw.get("core_confusion") or "")[:100],
         confidence=max(0.0, min(1.0, confidence)),
+        confirmed=confirmed,
     )
 
 
