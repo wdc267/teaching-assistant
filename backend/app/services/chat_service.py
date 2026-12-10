@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -23,7 +24,7 @@ from app.domain import constants as C
 from app.domain.enums import Intent, Owner, State, Verdict
 from app.domain.state_machine import Decision, DecisionInput, transition
 from app.llm.base import ChatLLM, LLMError
-from app.services import guard, knowledge, memory, syntax_check
+from app.services import guard, input_filter, knowledge, memory, ratelimit, syntax_check
 from app.services.agents import GenRequest, stream_reply
 from app.services.context import build_context, first_user_message, make_title
 from app.services.judge import JudgeResult, judge
@@ -104,6 +105,7 @@ async def _persist_assistant(
     task: str | None = None,
     core_confusion: str | None = None,
     task_card: str | None = None,
+    usage_json: str | None = None,
 ) -> None:
     await repo.add_message(
         session_id,
@@ -113,6 +115,7 @@ async def _persist_assistant(
         state_after=d.state.value,
         guard_hit=guard_hit,
         latency_ms=latency_ms,
+        usage_json=usage_json,
     )
     # 会话状态与判定附加信息一次写完，避免同一轮两次 UPDATE
     await repo.update_session_state(
@@ -140,13 +143,15 @@ async def _generate(
     llm: ChatLLM,
     settings: Settings,
     req: GenRequest,
+    *,
+    usage_out: list[dict] | None = None,
 ) -> AsyncIterator[tuple[str, str]]:
     """产出 ("delta", text) / ("reset", reason)，带边流边校验。"""
     buffer = ""
     emitted = False
     first_chunk_at: float | None = None
 
-    async for chunk in stream_reply(llm, settings, req):
+    async for chunk in stream_reply(llm, settings, req, usage_out=usage_out):
         if first_chunk_at is None:
             first_chunk_at = time.perf_counter()
         buffer += chunk
@@ -347,6 +352,111 @@ async def _chat_stream_locked(
         session = fresh
     before = State(session.state)
 
+    # 输入侧过滤（附录 B6.4）：命中直接返回固定话术，不进模型、不进状态机。
+    # 与 offtopic 同类落库，保证教师端能看到这条被拦下的消息。
+    blocked = input_filter.check(message, settings)
+    if blocked is not None:
+        yield {"event": "delta", "data": {"text": blocked}}
+        jr_blocked = JudgeResult(
+            intent=Intent.OFFTOPIC,
+            verdict=None,
+            task=session.task or "",
+            core_confusion="",
+            confidence=0.0,
+        )
+        decision_blocked = transition(
+            DecisionInput(
+                state=before,
+                wrong_streak=session.wrong_streak,
+                correct_streak=session.correct_streak,
+                intent=Intent.OFFTOPIC,
+                verdict=None,
+            ),
+            wrong_threshold=settings.wrong_threshold,
+            correct_threshold=settings.correct_threshold,
+        )
+        await _persist_user(session_id, message, jr_blocked, before)
+        await _persist_assistant(
+            session_id, text=blocked, d=decision_blocked,
+            guard_hit=False, latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+        yield {"event": "done", "data": {}}
+        return
+
+    # 速率限制（附录 B6.3）：超限不调模型、不落库，学生稍后重发即可
+    reason = ratelimit.check(session.student_id, settings)
+    if reason is not None:
+        logger.info("rate limited: session_id=%s reason=%s", session_id, reason)
+        yield {"event": "delta", "data": {"text": C.TEXT_RATE_LIMITED}}
+        yield {"event": "error", "data": {"code": "rate_limited", "retryable": True}}
+        return
+
+    # 全局并发槽位：等不到就快速失败，不让请求无限排队
+    try:
+        async with ratelimit.llm_slot(settings):
+            async for ev in _run_locked_turn(
+                llm, settings, session, message, before, started
+            ):
+                yield ev
+    except ratelimit.SlotBusy:
+        logger.info("llm slot busy: session_id=%s", session_id)
+        yield {"event": "delta", "data": {"text": C.TEXT_BUSY}}
+        yield {"event": "error", "data": {"code": "busy", "retryable": True}}
+
+
+def _sum_usage(parts: list[dict]) -> str | None:
+    """把多次生成调用的 usage 合并成一条 JSON（附录 B5.3，只记录不核算）。
+
+    护栏重写会让同一轮产生两次调用，calls 与 token 都累加；字段缺失记为 0，
+    不因为上游没返回 usage 就让整轮落库失败。
+    """
+    if not parts:
+        return None
+    prompt = sum(int(p.get("prompt_tokens") or 0) for p in parts)
+    completion = sum(int(p.get("completion_tokens") or 0) for p in parts)
+    return json.dumps(
+        {
+            "model": parts[-1].get("model") or "",
+            "calls": len(parts),
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+        },
+        ensure_ascii=False,
+    )
+
+
+async def _run_locked_turn(
+    llm: ChatLLM,
+    settings: Settings,
+    session: ChatSession,
+    message: str,
+    before: State,
+    started: float,
+) -> AsyncIterator[dict[str, Any]]:
+    """已拿到会话锁与全局槽位后的一轮：判定 → 生成 → 落库。"""
+    session_id = session.id  # type: ignore[assignment]
+
+    try:
+        async with asyncio.timeout(settings.turn_timeout):
+            async for ev in _turn_events(
+                llm, settings, session, message, before, started
+            ):
+                yield ev
+    except TimeoutError:
+        # 硬超时（附录 B6.6）：按生成失败处理，学生可重试
+        logger.warning("turn timeout: session_id=%s", session_id)
+        yield {"event": "error", "data": {"code": "llm_error", "retryable": True}}
+
+
+async def _turn_events(
+    llm: ChatLLM,
+    settings: Settings,
+    session: ChatSession,
+    message: str,
+    before: State,
+    started: float,
+) -> AsyncIterator[dict[str, Any]]:
+    session_id = session.id  # type: ignore[assignment]
     jr, decision, req, card, profile = await run_turn(llm, settings, session, message)
 
     # 判定服务不可用：不能静默按 uncertain 继续，否则学生会以为系统正常
@@ -373,9 +483,10 @@ async def _chat_stream_locked(
 
     collected: list[str] = []
     guard_hit = False
+    usage_parts: list[dict] = []
 
     try:
-        async for kind, payload in _generate(llm, settings, req):
+        async for kind, payload in _generate(llm, settings, req, usage_out=usage_parts):
             if kind == "delta":
                 collected.append(payload)
                 yield {"event": "delta", "data": {"text": payload}}
@@ -409,7 +520,9 @@ async def _chat_stream_locked(
                 profile=req.profile,
                 references=req.references,
             )
-            async for kind, payload in _generate(llm, settings, retry_req):
+            async for kind, payload in _generate(
+                llm, settings, retry_req, usage_out=usage_parts
+            ):
                 if kind == "delta":
                     text += payload
                     yield {"event": "delta", "data": {"text": payload}}
@@ -437,7 +550,7 @@ async def _chat_stream_locked(
         session_id, text=final_text, d=decision,
         guard_hit=guard_hit, latency_ms=latency,
         task=jr.task or None, core_confusion=jr.core_confusion or None,
-        task_card=memory.dump_card(card),
+        task_card=memory.dump_card(card), usage_json=_sum_usage(usage_parts),
     )
     if profile is not None:
         await repo.upsert_profile(session.student_id, profile)

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { effect } from 'vue'
 import { api, streamMessage } from '../api/client'
 import { resetChat, store } from '../stores/chat'
 import { sendMessage } from './useChat'
@@ -20,10 +21,96 @@ beforeEach(() => {
   vi.mocked(api.listSessions).mockResolvedValue({ items: [], next_cursor: null })
 })
 
+describe('超长消息', () => {
+  it('超过 4000 字只在本地提示，不发请求、不插气泡', async () => {
+    const sent = await sendMessage('你'.repeat(4001))
+
+    expect(sent).toBe(false)
+    expect(streamMessage).not.toHaveBeenCalled()
+    expect(store.messages).toEqual([])
+    expect(store.streaming).toBe(false)
+    expect(store.error).toContain('4001')
+    expect(store.error).toContain('4000')
+  })
+
+  it('正好 4000 字正常发出', async () => {
+    vi.mocked(streamMessage).mockImplementation(async (_id, _text, handlers) => {
+      handlers.onDelta('好的')
+      handlers.onDone()
+    })
+
+    const sent = await sendMessage('你'.repeat(4000))
+
+    expect(sent).toBe(true)
+    expect(streamMessage).toHaveBeenCalledTimes(1)
+    expect(store.messages).toHaveLength(2)
+  })
+
+  it('超长内容被拦下后输入框可恢复（返回 false）', async () => {
+    // Composer 依据返回值决定是否把原文放回输入框
+    const sent = await sendMessage('a'.repeat(5000))
+    expect(sent).toBe(false)
+  })
+})
+
+describe('请求结束态', () => {
+  it('流正常结束后气泡不残留 pending', async () => {
+    vi.mocked(streamMessage).mockImplementation(async (_id, _text, handlers) => {
+      handlers.onDelta('好的')
+      handlers.onDone()
+    })
+
+    await sendMessage('列表怎么添加元素')
+
+    expect(store.messages.at(-1)?.pending).toBe(false)
+    expect(store.messages.at(-1)?.content).toBe('好的')
+    expect(store.streaming).toBe(false)
+  })
+
+  // 回归：乐观消息曾以原始对象 push，onDelta 改的是原始对象而非代理，
+  // 依赖更新不触发 → 气泡永远转圈，刷新后才看到回复。
+  it('流式增量必须触发响应式更新', async () => {
+    let renders = 0
+    const stop = effect(() => {
+      const last = store.messages.at(-1)
+      if (last) {
+        void last.content
+        void last.pending
+      }
+      renders++
+    })
+    const base = renders
+
+    vi.mocked(streamMessage).mockImplementation(async (_id, _text, handlers) => {
+      handlers.onDelta('增量')
+    })
+
+    await sendMessage('列表怎么添加元素')
+    stop()
+
+    expect(renders - base).toBeGreaterThan(1)
+  })
+
+  it('流被中断且无 onDone 时，气泡也会退出加载态', async () => {
+    vi.mocked(streamMessage).mockImplementation(async (_id, _text, handlers) => {
+      handlers.onDelta('半截')
+      throw new TypeError('Failed to fetch')
+    })
+
+    await sendMessage('列表怎么添加元素')
+
+    expect(store.messages.at(-1)?.pending).toBe(false)
+    expect(store.streaming).toBe(false)
+    expect(store.error).toBe('网络中断，请重试')
+  })
+})
+
 describe('sendMessage 错误提示', () => {
   it.each([
     ['judge_unavailable', true, '判定服务暂时不可用，本轮未计入，请稍后重试'],
     ['llm_error', true, '回复生成失败，请稍后重试'],
+    ['rate_limited', true, '发送过于频繁，请先消化一下刚才的提示再继续'],
+    ['busy', true, '现在提问的同学有点多，请稍等片刻再发一次'],
     ['internal', true, '服务器处理出错，请稍后重试；若持续出现，请联系老师'],
     ['http_401', false, '登录已失效，请刷新页面后重新输入姓名'],
     ['http_404', false, '当前会话不存在或已删除，请切换或新建会话'],

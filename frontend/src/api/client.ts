@@ -45,6 +45,14 @@ export class ApiError extends Error {
   }
 }
 
+/** 与后端 `schemas.SendIn.max_length` 保持一致，超长在前端就拦下，不发请求。 */
+export const MAX_MESSAGE_CHARS = 4000
+
+/** 按 Unicode 码点计数：JS 的 `.length` 会把 emoji 算 2 个，导致前端比后端更早拒绝。 */
+export function messageLength(text: string): number {
+  return [...text].length
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -82,7 +90,13 @@ export const api = {
     request<{ session: SessionSummary; messages: ChatMessage[] }>(`/api/sessions/${id}`),
 
   overview: () => request<StudentOverview>('/api/me/overview'),
+
+  /** 删掉本人全部数据（硬删除）。成功后 cookie 也失效，需要重新输入姓名。 */
+  deleteMe: () => request<void>('/api/students/me', { method: 'DELETE' }),
 }
+
+/** 导出链接：同源请求会自动带 cookie，用 <a download> 交给浏览器处理。 */
+export const exportMeUrl = '/api/students/me/export'
 
 export interface SseHandlers {
   onDelta: (text: string) => void

@@ -160,7 +160,7 @@ def test_build_agent_messages_includes_first_question_and_summary():
     body = messages[1]["content"]
     assert "本会话最初的问题：我最初问的是循环" in body
     assert "会话摘要：（已压缩 4 条早期消息）学生已会写循环" in body
-    assert "学生本轮消息：本轮消息" in body
+    assert "学生本轮消息：\n<<<STUDENT_MESSAGE\n本轮消息\nSTUDENT_MESSAGE>>>" in body
     assert body.index("会话摘要") < body.index("最近对话") < body.index("学生本轮消息")
 
 

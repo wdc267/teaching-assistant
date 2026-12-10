@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from app.config import Settings
+from app.services.injection import sanitize, wrap_student_message
 
 # 步 1：单条消息的硬上限。超过则保留头尾，中间以标记代替。
 MAX_SINGLE_MESSAGE_CHARS = 1200
@@ -151,7 +152,8 @@ def first_user_message(history: list[dict[str, str]]) -> str:
     """会话第一条学生消息；摘要与窗口都动不到它（PRD 8.3.1）。"""
     for m in history:
         if m["role"] == "user":
-            text = " ".join(m["content"].split())
+            # 与最近对话同源清洗：首问也可能带着伪造的分隔符
+            text = " ".join(sanitize(m["content"]).split())
             return text[:FIRST_QUESTION_MAX_CHARS]
     return ""
 
@@ -162,7 +164,9 @@ def render_history(history: list[dict[str, str]]) -> str:
     lines = []
     for m in history:
         who = "学生" if m["role"] == "user" else "助手"
-        lines.append(f"{who}：{m['content']}")
+        # 历史里的学生原文也要清洗：早先的消息可能带着伪造的分隔符
+        content = sanitize(m["content"]) if m["role"] == "user" else m["content"]
+        lines.append(f"{who}：{content}")
     return "\n".join(lines)
 
 
@@ -199,7 +203,7 @@ def build_agent_messages(
             "教材参考（仅用于理解概念，不得逐字复述，不得提及书名或页码）：\n"
             + references
         )
-    parts.append(f"学生本轮消息：{message}")
+    parts.append(wrap_student_message(message))
 
     return [
         {"role": "system", "content": system_prompt},

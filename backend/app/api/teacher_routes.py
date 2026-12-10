@@ -11,7 +11,9 @@ from __future__ import annotations
 import csv
 import io
 
-from fastapi import APIRouter, Cookie, HTTPException, Response
+import logging
+
+from fastapi import APIRouter, Cookie, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.api import teacher_auth
@@ -30,8 +32,31 @@ from app.api.schemas import (
 from app.config import get_settings
 from app.db import repo
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/teacher")
 settings = get_settings()
+
+
+async def _audit(
+    request: Request | None,
+    *,
+    action: str,
+    target_type: str | None = None,
+    target_id: str | int | None = None,
+) -> None:
+    """教师侧留痕（附录 B6.7）。审计失败绝不影响请求。"""
+    try:
+        await repo.add_audit(
+            actor_type="teacher",
+            actor_id="single-password",
+            action=action,
+            target_type=target_type,
+            target_id=str(target_id) if target_id is not None else None,
+            ip=request.client.host if request and request.client else None,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("audit write failed: action=%s", action, exc_info=True)
 
 
 def _require_teacher(token: str | None) -> None:
@@ -42,11 +67,15 @@ def _require_teacher(token: str | None) -> None:
 
 
 @router.post("/login")
-async def login(body: TeacherLoginIn, response: Response) -> dict:
+async def login(
+    body: TeacherLoginIn, request: Request, response: Response
+) -> dict:
     if not teacher_auth.teacher_enabled():
         raise HTTPException(status_code=503, detail="teacher_disabled")
     if not teacher_auth.check_password(body.password):
+        await _audit(request, action="teacher_login_failed")
         raise HTTPException(status_code=401, detail="bad_password")
+    await _audit(request, action="teacher_login")
     response.set_cookie(
         key=settings.teacher_cookie_name,
         value=teacher_auth.sign_teacher_token(),
@@ -81,12 +110,16 @@ async def students(ta_teacher: str | None = Cookie(default=None)) -> TeacherStud
 
 @router.get("/students/{student_id}", response_model=TeacherStudentDetailOut)
 async def student_detail(
-    student_id: int, ta_teacher: str | None = Cookie(default=None)
+    student_id: int,
+    request: Request,
+    ta_teacher: str | None = Cookie(default=None),
 ) -> TeacherStudentDetailOut:
     _require_teacher(ta_teacher)
     detail = await repo.teacher_student_detail(student_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="student_not_found")
+    await _audit(request, action="teacher_view_student", target_type="student",
+                 target_id=student_id)
     return TeacherStudentDetailOut(
         student=TeacherStudentInfo(**detail["student"]),
         stats=TeacherStudentStats(**detail["stats"]),
@@ -96,23 +129,31 @@ async def student_detail(
 
 @router.delete("/students/{student_id}", status_code=204)
 async def delete_student(
-    student_id: int, ta_teacher: str | None = Cookie(default=None)
+    student_id: int,
+    request: Request,
+    ta_teacher: str | None = Cookie(default=None),
 ) -> Response:
     """合规删除：该生全部会话与消息一并清除，不可恢复。"""
     _require_teacher(ta_teacher)
     if not await repo.hard_delete_student(student_id):
         raise HTTPException(status_code=404, detail="student_not_found")
+    await _audit(request, action="teacher_delete_student", target_type="student",
+                 target_id=student_id)
     return Response(status_code=204)
 
 
 @router.get("/sessions/{session_id}", response_model=TeacherSessionDetailOut)
 async def session_detail(
-    session_id: int, ta_teacher: str | None = Cookie(default=None)
+    session_id: int,
+    request: Request,
+    ta_teacher: str | None = Cookie(default=None),
 ) -> TeacherSessionDetailOut:
     _require_teacher(ta_teacher)
     detail = await repo.teacher_session_detail(session_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="session_not_found")
+    await _audit(request, action="teacher_view_session", target_type="session",
+                 target_id=session_id)
     return TeacherSessionDetailOut(
         session=TeacherSessionInfo(**detail["session"]),
         messages=[TeacherMessageOut(**m) for m in detail["messages"]],
@@ -121,12 +162,16 @@ async def session_detail(
 
 @router.delete("/sessions/{session_id}", status_code=204)
 async def delete_session(
-    session_id: int, ta_teacher: str | None = Cookie(default=None)
+    session_id: int,
+    request: Request,
+    ta_teacher: str | None = Cookie(default=None),
 ) -> Response:
     """真正的清除。学生端的软删除也在这里彻底去除。"""
     _require_teacher(ta_teacher)
     if not await repo.hard_delete_session(session_id):
         raise HTTPException(status_code=404, detail="session_not_found")
+    await _audit(request, action="teacher_delete_session", target_type="session",
+                 target_id=session_id)
     return Response(status_code=204)
 
 
@@ -139,11 +184,19 @@ _EXPORT_COLUMNS = [
 
 @router.get("/export.csv")
 async def export_csv(
-    anonymize: int = 0, ta_teacher: str | None = Cookie(default=None)
+    request: Request,
+    anonymize: int = 0,
+    ta_teacher: str | None = Cookie(default=None),
 ):
     """全量导出。anonymize=1 时姓名替换为哈希（PRD 13.4 脱敏导出）。"""
     _require_teacher(ta_teacher)
     rows = await repo.export_rows()
+    await _audit(
+        request,
+        action="teacher_export_anonymized" if anonymize else "teacher_export",
+        target_type="export",
+        target_id=f"{len(rows)} rows",
+    )
 
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=_EXPORT_COLUMNS, extrasaction="ignore")

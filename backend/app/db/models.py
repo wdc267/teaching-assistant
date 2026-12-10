@@ -110,5 +110,26 @@ class Message(SQLModel, table=True):
     state_after: str | None = Field(default=None, max_length=16)
     guard_hit: bool = Field(default=False)
     latency_ms: int | None = Field(default=None)
+    # 生成本轮的 token 用量（附录 B5.3）：只记录，不做金额换算。
+    # 形如 {"model": "...", "calls": 1, "prompt_tokens": 812, "completion_tokens": 96}
+    usage_json: str | None = Field(default=None)
 
+    created_at: datetime = Field(default_factory=utcnow, index=True)
+
+
+class AuditLog(SQLModel, table=True):
+    """合规审计（附录 B6.7）：谁在什么时候看过/导出/删除了什么。
+
+    只记 ID 与动作名，绝不写消息正文——审计表本身不是数据副本。
+    """
+
+    __tablename__ = "audit"
+
+    id: int | None = Field(default=None, primary_key=True)
+    actor_type: str = Field(max_length=16)  # teacher | student
+    actor_id: str | None = Field(default=None, max_length=64)
+    action: str = Field(max_length=48, index=True)
+    target_type: str | None = Field(default=None, max_length=24)
+    target_id: str | None = Field(default=None, max_length=64)
+    ip: str | None = Field(default=None, max_length=64)
     created_at: datetime = Field(default_factory=utcnow, index=True)

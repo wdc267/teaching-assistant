@@ -1,7 +1,16 @@
-import { api, streamMessage, ApiError } from '../api/client'
+import { reactive } from 'vue'
+import { api, streamMessage, ApiError, MAX_MESSAGE_CHARS, messageLength } from '../api/client'
 import { nextLocalId, resetChat, store } from '../stores/chat'
+import type { UiMessage } from '../stores/chat'
 
 let controller: AbortController | null = null
+
+/**
+ * 前端看门狗：服务端单轮硬超时 30s，加上排队等并发槽位最多 20s，
+ * 正常一轮不会超过 50s。留足余量后仍无任何事件，就主动断开，
+ * 避免网络层一直不结算导致气泡永远转圈（用户只能刷新）。
+ */
+const TURN_DEADLINE_MS = 90_000
 
 export async function bootstrap(): Promise<void> {
   try {
@@ -88,6 +97,30 @@ export async function loadOverview(): Promise<void> {
   }
 }
 
+/**
+ * 删除本人全部数据。成功后本地必须回到"未登录"状态：
+ * cookie 已在服务端清除，任何残留的会话/消息都只是过期视图。
+ */
+export async function deleteMyData(): Promise<boolean> {
+  try {
+    await api.deleteMe()
+  } catch {
+    store.error = '删除失败，请稍后重试'
+    return false
+  }
+  controller?.abort()
+  controller = null
+  resetChat()
+  store.student = null
+  store.sessions = []
+  store.nextCursor = null
+  store.activeSessionId = null
+  store.overview = null
+  store.overviewOpen = false
+  store.drawerOpen = false
+  return true
+}
+
 export async function newSession(): Promise<void> {
   controller?.abort()
   controller = null
@@ -104,6 +137,10 @@ function chatErrorMessage(code: string, retryable: boolean): string {
       return '判定服务暂时不可用，本轮未计入，请稍后重试'
     case 'llm_error':
       return '回复生成失败，请稍后重试'
+    case 'rate_limited':
+      return '发送过于频繁，请先消化一下刚才的提示再继续'
+    case 'busy':
+      return '现在提问的同学有点多，请稍等片刻再发一次'
     case 'internal':
       return '服务器处理出错，请稍后重试；若持续出现，请联系老师'
     case 'http_401':
@@ -122,9 +159,18 @@ function chatErrorMessage(code: string, retryable: boolean): string {
   }
 }
 
-export async function sendMessage(text: string): Promise<void> {
+/** 返回 true 表示已发出请求；false 表示被本地拦下（调用方应保留输入内容）。 */
+export async function sendMessage(text: string): Promise<boolean> {
   const content = text.trim()
-  if (!content || store.streaming || store.activeSessionId === null) return
+  if (!content || store.streaming || store.activeSessionId === null) return false
+
+  // 超长在本地就拦下：不弹乐观消息、不发请求。之前只靠后端 422，
+  // 请求已发出但响应体被浏览器丢弃，气泡会一直转圈到刷新为止。
+  const length = messageLength(content)
+  if (length > MAX_MESSAGE_CHARS) {
+    store.error = `消息有 ${length} 字，超过 ${MAX_MESSAGE_CHARS} 字上限，请只保留关键代码或问题描述`
+    return false
+  }
 
   store.error = ''
   store.messages.push({
@@ -135,19 +181,30 @@ export async function sendMessage(text: string): Promise<void> {
     created_at: new Date().toISOString(),
   })
 
-  const assistant = {
+  // 必须包成 reactive 再 push：直接改原始对象的属性不会触发依赖更新
+  // （Vue 的响应式代理只在通过 proxy 读写时才追踪）。否则气泡会一直停在
+  // 「加载中」，直到 onDone 触发 refreshTail 整体替换数组才突然出现内容。
+  const assistant = reactive<UiMessage>({
     id: nextLocalId(),
-    role: 'assistant' as const,
+    role: 'assistant',
     content: '',
     agent: null,
     created_at: new Date().toISOString(),
     pending: true,
-  }
+  })
   store.messages.push(assistant)
   store.streaming = true
 
   controller = new AbortController()
   const targetSession = store.activeSessionId
+  const signal = controller.signal
+  let settled = false
+
+  const watchdog = setTimeout(() => {
+    if (settled) return
+    store.error = '这一轮等太久了，连接已断开，请重试'
+    controller?.abort()
+  }, TURN_DEADLINE_MS)
 
   try {
     await streamMessage(
@@ -178,19 +235,24 @@ export async function sendMessage(text: string): Promise<void> {
           assistant.pending = false
         },
       },
-      controller.signal,
+      signal,
     )
   } catch (e) {
     if (store.activeSessionId === targetSession && (e as Error).name !== 'AbortError') {
       store.error = '网络中断，请重试'
     }
   } finally {
+    settled = true
+    clearTimeout(watchdog)
     if (store.activeSessionId === targetSession) {
       store.streaming = false
+      // 无论正常结束、报错还是被主动中止，气泡都不能留在"加载中"状态，
+      // 否则用户只能刷新页面才能看到结果。
       assistant.pending = false
       void loadSessions()
     }
   }
+  return true
 }
 
 /** 流结束后拉一次会话详情，把乐观消息替换为真实 id */

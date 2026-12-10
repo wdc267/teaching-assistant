@@ -635,6 +635,51 @@ body {
   color: var(--muted);
 }
 
+/* 「我的数据」区（设计规范 B4.4）：导出与删除并排，删除用危险色 */
+.my-data {
+  margin-top: 26px;
+  padding-top: 18px;
+  border-top: 1px solid rgba(43, 52, 69, 0.08);
+}
+
+.my-data-hint {
+  margin: 0 0 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.my-data-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.my-data-actions .ghost-btn {
+  border: 1px solid rgba(43, 52, 69, 0.14);
+  text-decoration: none;
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.danger-btn {
+  border: 1px solid rgba(201, 74, 74, 0.35);
+  background: rgba(201, 74, 74, 0.06);
+  color: #c94a4a;
+  font-size: 14px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.danger-btn:hover:not(:disabled) {
+  background: rgba(201, 74, 74, 0.12);
+}
+
+.danger-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .error-toast {
   position: fixed;
   left: 50%;

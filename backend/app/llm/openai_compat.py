@@ -96,24 +96,45 @@ class OpenAICompatLLM:
         temperature: float = 0.7,
         timeout: float = 60.0,
         max_tokens: int | None = None,
+        usage_out: list[dict] | None = None,
     ) -> AsyncIterator[str]:
-        extra: dict = {}
-        if max_tokens:
-            extra["max_tokens"] = max_tokens
-        try:
-            stream = await self._client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                timeout=timeout,
-                stream=True,
-                **extra,
-            )
-        except (APITimeoutError, APIError) as exc:
-            raise LLMError(f"gen request failed: {exc}") from exc
+        # 流式响应默认不返回 usage，必须显式要求；部分兼容实现不认这个参数，
+        # 所以失败时去掉重试一次（与 chat_json 的 response_format 降级同思路）。
+        for include_usage in (True, False):
+            extra: dict = {}
+            if max_tokens:
+                extra["max_tokens"] = max_tokens
+            if include_usage:
+                extra["stream_options"] = {"include_usage": True}
+            try:
+                stream = await self._client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    timeout=timeout,
+                    stream=True,
+                    **extra,
+                )
+            except APITimeoutError as exc:
+                raise LLMError(f"gen request failed: {exc}") from exc
+            except APIError as exc:
+                if include_usage and _looks_like_stream_options_unsupported(exc):
+                    continue
+                raise LLMError(f"gen request failed: {exc}") from exc
+            break
 
         try:
             async for chunk in stream:
+                # usage-only chunk 的 choices 为空，必须在 continue 之前取走
+                usage = getattr(chunk, "usage", None)
+                if usage is not None and usage_out is not None:
+                    usage_out.append(
+                        {
+                            "model": getattr(chunk, "model", None) or model,
+                            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                            "completion_tokens": getattr(usage, "completion_tokens", None),
+                        }
+                    )
                 if not chunk.choices:
                     continue
                 delta = chunk.choices[0].delta
@@ -135,6 +156,18 @@ def _looks_like_param_unsupported(exc: APIError) -> bool:
         return False
     text = str(exc).lower()
     return any(k in text for k in ("response_format", "json_object", "json mode", "unsupported"))
+
+
+def _looks_like_stream_options_unsupported(exc: APIError) -> bool:
+    """4xx 是否因为供应商不认 ``stream_options`` / ``include_usage``。"""
+    status = getattr(exc, "status_code", None)
+    if status not in (400, 404, 422):
+        return False
+    text = str(exc).lower()
+    return any(
+        k in text
+        for k in ("stream_options", "include_usage", "unsupported", "unrecognized", "unknown")
+    )
 
 
 def _extract_json(raw: str) -> dict:

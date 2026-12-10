@@ -65,13 +65,20 @@ def build_messages(req: GenRequest) -> list[dict[str, str]]:
     )
 
 
-async def stream_reply(llm: ChatLLM, settings: Settings, req: GenRequest) -> AsyncIterator[str]:
+async def stream_reply(
+    llm: ChatLLM,
+    settings: Settings,
+    req: GenRequest,
+    *,
+    usage_out: list[dict] | None = None,
+) -> AsyncIterator[str]:
     async for chunk in llm.chat_stream(
         build_messages(req),
         model=settings.gen_model,
         temperature=temperature_for(req.owner, settings),
         timeout=settings.gen_timeout,
         max_tokens=settings.gen_max_tokens,
+        usage_out=usage_out,
     ):
         yield chunk
 

@@ -6,7 +6,8 @@ import re
 import traceback
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Cookie, HTTPException, Response
+from fastapi import APIRouter, Cookie, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import get_llm, read_student_id, sign_student_id
@@ -43,6 +44,28 @@ def _require_student(token: str | None) -> int:
     if student_id is None:
         raise HTTPException(status_code=401, detail="need_name")
     return student_id
+
+
+async def _audit(
+    request: Request | None,
+    *,
+    student_id: int | None,
+    action: str,
+    target_type: str | None = None,
+    target_id: str | None = None,
+) -> None:
+    """审计写入失败绝不影响请求本身（附录 B6.7）。"""
+    try:
+        await repo.add_audit(
+            actor_type="student",
+            actor_id=str(student_id) if student_id is not None else None,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            ip=request.client.host if request and request.client else None,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("audit write failed: action=%s", action, exc_info=True)
 
 
 async def _owned_session(session_id: int, student_id: int):
@@ -174,6 +197,46 @@ async def delete_session(
     await _owned_session(session_id, student_id)
     await repo.soft_delete_session(session_id)
     return Response(status_code=204)
+
+
+# ---------- 我的数据（附录 B5.2 / PRD 13.4）----------
+@router.get("/students/me/export")
+async def export_me(
+    request: Request,
+    ta_student: str | None = Cookie(default=None),
+) -> JSONResponse:
+    """数据可携带权：导出该生全部会话与消息，含自己软删除的会话。"""
+    student_id = _require_student(ta_student)
+    data = await repo.export_student(student_id)
+    if data is None:
+        raise HTTPException(status_code=401, detail="need_name")
+    await _audit(request, student_id=student_id, action="student_export_self")
+    return JSONResponse(
+        content=data,
+        headers={"Content-Disposition": 'attachment; filename="my-data.json"'},
+    )
+
+
+@router.delete("/students/me", status_code=204)
+async def delete_me(
+    request: Request,
+    response: Response,
+    ta_student: str | None = Cookie(default=None),
+) -> Response:
+    """学生自助删除：硬删除本人全部数据，并清除 cookie。
+
+    学生端的会话删除是软删除（教师仍可见），但"删除我的数据"是数据主体
+    请求，语义上必须真的清除，否则等于没删。
+    """
+    student_id = _require_student(ta_student)
+    deleted = await repo.hard_delete_student(student_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="student_not_found")
+    await _audit(request, student_id=student_id, action="student_delete_self")
+    # 必须复用注入的 response，新建 Response 会丢掉 delete_cookie 的 Set-Cookie
+    response.status_code = 204
+    response.delete_cookie(key=settings.cookie_name, path="/")
+    return response
 
 
 # ---------- 个人中心 ----------

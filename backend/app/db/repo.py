@@ -8,7 +8,14 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, func, text
 from sqlmodel import col, select
 
-from app.db.models import ChatSession, Message, Student, StudentProfile, utcnow
+from app.db.models import (
+    AuditLog,
+    ChatSession,
+    Message,
+    Student,
+    StudentProfile,
+    utcnow,
+)
 from app.db import session as db_session
 
 
@@ -545,6 +552,111 @@ async def export_rows() -> list[dict]:
         ]
 
 
+def _message_export(m: Message) -> dict:
+    return {
+        "message_id": m.id,
+        "role": m.role,
+        "agent": m.agent,
+        "content": m.content,
+        "intent": m.intent,
+        "verdict": m.verdict,
+        "confidence": m.confidence,
+        "core_confusion": m.core_confusion,
+        "state_before": m.state_before,
+        "state_after": m.state_after,
+        "guard_hit": bool(m.guard_hit),
+        "latency_ms": m.latency_ms,
+        "created_at": m.created_at.isoformat(),
+    }
+
+
+async def export_student(student_id: int) -> dict | None:
+    """学生自助导出（附录 B5.2 / PRD 13.4 数据可携带权）。
+
+    返回该生**全部**会话与消息，包含学生自己软删除的会话（带 ``deleted``
+    标记）——"我删掉的内容"仍是该生数据的一部分，隐瞒它等于不完整的导出。
+    字段风格与 ``export_rows`` 保持一致，只是组织成嵌套结构。
+    """
+    async with db_session.SessionFactory() as db:
+        student = await db.get(Student, student_id)
+        if student is None:
+            return None
+
+        sessions = list(
+            (
+                await db.exec(
+                    select(ChatSession)
+                    .where(ChatSession.student_id == student_id)
+                    .order_by(col(ChatSession.id))
+                )
+            ).all()
+        )
+        msgs = (
+            await db.exec(
+                select(Message)
+                .join(ChatSession, col(Message.session_id) == col(ChatSession.id))
+                .where(ChatSession.student_id == student_id)
+                .order_by(col(Message.id))
+            )
+        ).all()
+
+        grouped: dict[int, list[dict]] = {s.id: [] for s in sessions}  # type: ignore[misc]
+        for m in msgs:
+            grouped.setdefault(m.session_id, []).append(_message_export(m))
+
+        return {
+            "exported_at": _now().isoformat(),
+            "student": {
+                "student_id": student.id,
+                "name": student.name,
+                "created_at": student.created_at.isoformat(),
+                "last_seen_at": student.last_seen_at.isoformat(),
+            },
+            "sessions": [
+                {
+                    "session_id": s.id,
+                    "title": s.title,
+                    "created_at": s.created_at.isoformat(),
+                    "updated_at": s.updated_at.isoformat(),
+                    "deleted": s.deleted_at is not None,
+                    "deleted_at": s.deleted_at.isoformat() if s.deleted_at else None,
+                    "messages": grouped.get(s.id, []),
+                }
+                for s in sessions
+            ],
+        }
+
+
+# ---------- 审计（附录 B6.7） ----------
+async def add_audit(
+    *,
+    actor_type: str,
+    action: str,
+    actor_id: str | None = None,
+    target_type: str | None = None,
+    target_id: str | None = None,
+    ip: str | None = None,
+) -> None:
+    async with db_session.SessionFactory() as db:
+        db.add(
+            AuditLog(
+                actor_type=actor_type,
+                actor_id=actor_id,
+                action=action,
+                target_type=target_type,
+                target_id=target_id,
+                ip=ip,
+            )
+        )
+        await db.commit()
+
+
+async def list_audit(limit: int = 100) -> list[AuditLog]:
+    async with db_session.SessionFactory() as db:
+        stmt = select(AuditLog).order_by(col(AuditLog.id).desc()).limit(limit)
+        return list((await db.exec(stmt)).all())
+
+
 # ---------- 教材知识库（附录 B4.6） ----------
 async def search_kb_chunks(match_query: str, limit: int = 20) -> list[dict]:
     """FTS5 关键词召回，只返回 prose 切片。``match_query`` 由服务层构造。
@@ -621,6 +733,7 @@ async def add_message(
     state_after: str | None = None,
     guard_hit: bool = False,
     latency_ms: int | None = None,
+    usage_json: str | None = None,
 ) -> Message:
     async with db_session.SessionFactory() as db:
         m = Message(
@@ -636,6 +749,7 @@ async def add_message(
             state_after=state_after,
             guard_hit=guard_hit,
             latency_ms=latency_ms,
+            usage_json=usage_json,
         )
         db.add(m)
         await db.commit()

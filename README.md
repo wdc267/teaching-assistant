@@ -9,7 +9,7 @@
 | `PRD-多智能体元认知支架系统.md` | 功能范围、业务规则、优先级、验收标准、上线门槛 |
 | `设计稿与设计规范.md` | 视觉、交互、文案定稿 |
 | `技术方案.md` | 架构、选型、数据模型、API/SSE、上下文工程、RAG、配置、部署 |
-| `PRD-附录B-改进设计.md` | 未落地的改进提案与路线图 |
+| `PRD-附录B-改进设计.md` | 改进设计：已落地部分的状态标注 + 未落地提案与路线图 |
 
 文档间的权威边界见主 PRD 第 0 节。
 
@@ -48,10 +48,22 @@ cp .env.example .env
 |---|---|
 | `MODEL_BASE_URL` / `MODEL_API_KEY` | OpenAI 兼容地址与密钥 |
 | `JUDGE_MODEL` / `GEN_MODEL` | 判定模型（快、便宜）/ 生成模型（强） |
-| `SESSION_SECRET` | cookie 签名密钥。**默认值仅用于开发，上线前必须替换** |
+| `SESSION_SECRET` | cookie 签名密钥。**留空或保持 `dev-only-change-me` 时服务拒绝启动**；建议 ≥ 16 位随机串 |
 | `TEACHER_PASSWORD` | 教师端口令。留空则教师端整体关闭 |
 | `RAG_ENABLED` | 教材参考检索开关，默认关 |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | OpenAI 兼容 embedding 服务；未配置则检索退化为 FTS-only |
+| `GEN_MAX_TOKENS` / `TURN_TIMEOUT` | 生成回复上限（默认 400 token）与单轮硬超时（默认 30s） |
+| `RATE_LIMIT_ENABLED` / `RATE_LIMIT_PER_MIN` / `RATE_LIMIT_PER_HOUR` | 每生速率限制（默认开，10 轮/分、60 轮/小时） |
+| `LLM_MAX_CONCURRENCY` / `LLM_SLOT_TIMEOUT` | 全局并发 LLM 调用上限（默认 10）与等槽超时（默认 20s） |
+| `INPUT_BLOCKED_TERMS` | 学校自定义敏感词，逗号分隔；留空只用内置越狱/密钥检测 |
+
+生成 `SESSION_SECRET`：
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+> 速率限制与并发槽位是**进程内**状态，必须单 worker 运行（见"运行"）。多 worker 会让每个进程各有一份配额。
 
 ## 运行
 
@@ -91,6 +103,15 @@ uv run python -m scripts.eval_rag --db sqlite+aiosqlite:///./data/app.db
 
 PDF 只在本地读取，不提交、不导出；切片与向量只存在 `backend/data/`（已 gitignore）。检索行为、参数与降级矩阵见 `技术方案.md` 第 8 节。
 
+## 学生数据导出与删除
+
+个人中心（顶栏"我的学习情况"）底部有「我的数据」区，学生可以：
+
+- **导出我的数据** → `GET /api/students/me/export`，下载一份 JSON，含全部会话（含学生自己软删除的会话，标 `deleted=true`）与每条消息的判定留痕。
+- **删除我的全部数据** → `DELETE /api/students/me`，硬删除本人全部会话、消息、学习画像与学生记录，并清除 cookie；前端随即回到姓名门禁。
+
+两条操作都写 `audit` 表（只记动作与 ID，不记正文）。教师端另有 `DELETE /api/teacher/students/{id}`、`GET /api/teacher/export.csv`，行为不变。
+
 ## 测试
 
 ```bash
@@ -109,9 +130,13 @@ backend/app/
   services/chat_service.py     编排：判定 → 转移 → 生成 → 落库
   services/knowledge.py        教材检索：FTS5 + embedding，RRF 融合，超时降级
   services/textbook_ingest.py  教材清洗与切块（纯函数）
+  services/ratelimit.py        每生滑动窗口限流 + 全局并发槽位
+  services/input_filter.py     输入侧过滤：密钥形态 / 越狱特征 / 自定义词表
+  services/injection.py        学生消息分隔块包裹与伪造边界清洗
   llm/embeddings.py            OpenAI 兼容 embedding 客户端
   llm/openai_compat.py         LLM 适配层
-  api/routes.py                HTTP + SSE
+  api/routes.py                HTTP + SSE（含学生自助导出/删除）
+  api/teacher_routes.py        教师后台（查看、删除、导出、审计埋点）
   prompts/*.v1.md              提示词（改提示词不改代码）
 backend/scripts/
   ingest_textbook.py           PDF 离线入库（唯一 import pypdf 的地方）

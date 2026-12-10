@@ -21,7 +21,13 @@ async function submit() {
   text.value = ''
   await nextTick()
   autoGrow()
-  await sendMessage(content)
+  const sent = await sendMessage(content)
+  // 被本地拦下（如超过 4000 字）时把原文放回去，否则内容被清空还没发出去
+  if (!sent) {
+    text.value = content
+    await nextTick()
+    autoGrow()
+  }
 }
 
 function onKeydown(e: KeyboardEvent) {

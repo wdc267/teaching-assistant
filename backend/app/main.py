@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router
 from app.api.teacher_routes import router as teacher_router
+from app.config import ensure_secure_settings, get_settings
 from app.db.session import init_db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -19,6 +20,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # 先做安全自检再碰数据库：默认密钥下不应该留下任何启动痕迹
+    ensure_secure_settings(get_settings())
     await init_db()
     yield
 

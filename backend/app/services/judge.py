@@ -13,6 +13,7 @@ from pathlib import Path
 from app.config import Settings
 from app.domain.enums import Intent, Verdict
 from app.llm.base import ChatLLM, LLMError
+from app.services.injection import sanitize, wrap_student_message
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,9 @@ def build_messages(
     syntax_evidence: str = "",
 ) -> list[dict[str, str]]:
     history_text = "\n".join(
-        f"{'学生' if m['role'] == 'user' else '助手'}：{m['content']}" for m in history
+        f"{'学生' if m['role'] == 'user' else '助手'}："
+        f"{sanitize(m['content']) if m['role'] == 'user' else m['content']}"
+        for m in history
     ) or "（无）"
     parts = [
         f"当前任务：{task or '（未指定，学生可能刚开始）'}",
@@ -82,7 +85,7 @@ def build_messages(
             "代码静态检查（只说明能否被 Python 解析，不代表逻辑正确；"
             "仅供判定，不要写进任何输出字段）：\n" + syntax_evidence
         )
-    parts.append(f"学生本轮消息：{message}")
+    parts.append(wrap_student_message(message))
     user = "\n".join(parts)
     return [
         {"role": "system", "content": load_prompt()},

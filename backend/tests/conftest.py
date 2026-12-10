@@ -52,6 +52,58 @@ def _reset_context_settings():
 
 
 @pytest.fixture(autouse=True)
+def _reset_rate_limit():
+    """限流是进程内全局状态，且默认启用。
+
+    大多数用例按"一个学生连发很多轮"写，若不禁用会被自己触发 429。
+    需要测限流的用例自行打开 ``rate_limit_enabled``。
+    """
+    from app.config import get_settings
+    from app.services import ratelimit
+
+    s = get_settings()
+    saved = (
+        s.rate_limit_enabled,
+        s.rate_limit_per_min,
+        s.rate_limit_per_hour,
+        s.llm_max_concurrency,
+    )
+    s.rate_limit_enabled = False
+    ratelimit.reset()
+    yield
+    (
+        s.rate_limit_enabled,
+        s.rate_limit_per_min,
+        s.rate_limit_per_hour,
+        s.llm_max_concurrency,
+    ) = saved
+    ratelimit.reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_input_filter():
+    """本机 .env 可能配了学校敏感词表，测试默认清空。"""
+    from app.config import get_settings
+
+    s = get_settings()
+    saved = s.input_blocked_terms
+    s.input_blocked_terms = ""
+    yield
+    s.input_blocked_terms = saved
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime_limits():
+    """生成上限与单轮超时也是全局单例，测完复位。"""
+    from app.config import get_settings
+
+    s = get_settings()
+    saved = (s.gen_max_tokens, s.turn_timeout)
+    yield
+    s.gen_max_tokens, s.turn_timeout = saved
+
+
+@pytest.fixture(autouse=True)
 def _reset_embedding_settings():
     """settings 是进程级单例：清空本机 .env 里的 embedding 配置，
     避免测试调用真实 API；需要测试向量路径的用例自行 monkeypatch。"""

@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { onMounted, ref } from 'vue'
 import { store } from '../stores/chat'
-import { loadOverview } from '../composables/useChat'
+import { deleteMyData, loadOverview } from '../composables/useChat'
+import { exportMeUrl } from '../api/client'
+
+const deleting = ref(false)
 
 onMounted(() => {
   void loadOverview()
@@ -9,6 +12,16 @@ onMounted(() => {
 
 function shortDate(iso: string): string {
   return new Date(iso).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
+}
+
+async function removeMyData(): Promise<void> {
+  const ok = window.confirm(
+    '确定删除你的全部数据吗？包括所有对话记录、学习画像。删除后无法恢复。',
+  )
+  if (!ok) return
+  deleting.value = true
+  await deleteMyData()
+  deleting.value = false
 }
 </script>
 
@@ -51,6 +64,19 @@ function shortDate(iso: string): string {
         </ul>
         <p v-else class="overview-empty">还没有完成过的题目，先从一个问题开始吧。</p>
       </template>
+
+      <section class="my-data">
+        <h3 class="overview-sub">我的数据</h3>
+        <p class="my-data-hint">
+          导出会下载你在这台设备上的全部对话记录；删除会清除你的所有数据，无法恢复。
+        </p>
+        <div class="my-data-actions">
+          <a class="ghost-btn" :href="exportMeUrl" download="my-data.json">导出我的数据</a>
+          <button class="danger-btn" :disabled="deleting" @click="removeMyData">
+            {{ deleting ? '删除中…' : '删除我的全部数据' }}
+          </button>
+        </div>
+      </section>
     </section>
   </div>
 </template>

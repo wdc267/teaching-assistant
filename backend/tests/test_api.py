@@ -36,10 +36,15 @@ class FakeLLM:
         return self.summaries.pop(0) if self.summaries else "学生正在练习循环累加。"
 
     async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
-                          max_tokens: int | None = None) -> AsyncIterator[str]:
+                          max_tokens: int | None = None,
+                          usage_out: list[dict] | None = None) -> AsyncIterator[str]:
         self.reply_calls += 1
         self.seen_messages.append(messages)
         text = self.replies.pop(0) if self.replies else "你觉得这一步应该怎么做？"
+        if usage_out is not None:
+            usage_out.append(
+                {"model": model, "prompt_tokens": 100, "completion_tokens": 20}
+            )
         for i in range(0, len(text), 4):
             yield text[i : i + 4]
 
@@ -299,7 +304,8 @@ def test_history_and_new_session(db):
 
 class FailingLLM(FakeLLM):
     async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
-                          max_tokens: int | None = None):
+                          max_tokens: int | None = None,
+                          usage_out: list[dict] | None = None):
         from app.llm.base import LLMError
         raise LLMError("upstream down")
         yield ""  # pragma: no cover
@@ -378,9 +384,14 @@ class LeakyLLM(FakeLLM):
         self.calls = 0
 
     async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
-                          max_tokens: int | None = None):
+                          max_tokens: int | None = None,
+                          usage_out: list[dict] | None = None):
         import asyncio
         self.calls += 1
+        if usage_out is not None:
+            usage_out.append(
+                {"model": model, "prompt_tokens": 100, "completion_tokens": 20}
+            )
         text = "你可以写 print(x) 试试" if self.calls == 1 else "你觉得这一步应该先做什么？"
         for ch in text:
             await asyncio.sleep(0)
@@ -557,7 +568,7 @@ def test_compaction_keeps_first_question_and_leaves_no_gap(db):
     prompt = fake.seen_messages[-1][-1]["content"]
     assert f"本会话最初的问题：{first}" in prompt
     assert f"会话摘要：（已压缩 {covered} 条早期消息）" in prompt
-    assert "学生本轮消息：第10次：还是不对" in prompt
+    assert "学生本轮消息：\n<<<STUDENT_MESSAGE\n第10次：还是不对\nSTUDENT_MESSAGE>>>" in prompt
 
 
 def test_core_confusion_is_recorded_per_message(db):
@@ -606,7 +617,8 @@ def test_concurrent_same_session_does_not_lose_counts(db):
                     "core_confusion": "卡点", "confidence": 0.9}
 
         async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
-                              max_tokens: int | None = None):
+                              max_tokens: int | None = None,
+                              usage_out: list[dict] | None = None):
             self.reply_calls += 1
             await asyncio.sleep(0.02)
             yield "再检查一下。"
@@ -641,7 +653,8 @@ def test_short_reply_is_streamed_without_waiting_for_full_generation(db):
 
     class SlowChunkLLM(FakeLLM):
         async def chat_stream(self, messages, *, model, temperature=0.7, timeout=60.0,
-                              max_tokens: int | None = None):
+                              max_tokens: int | None = None,
+                              usage_out: list[dict] | None = None):
             self.reply_calls += 1
             for ch in "你先想想需要什么数据？":  # 11 字，远小于 40
                 await asyncio.sleep(0.12)

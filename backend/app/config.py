@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+# 开发占位值。上线前必须替换，否则任何人都能伪造任意学生 cookie（PRD G1）。
+DEFAULT_SESSION_SECRET = "dev-only-change-me"
+
+# 低于该长度视为"可被猜到"的弱密钥，只告警不拒绝启动。
+_MIN_SECRET_LEN = 16
 
 
 class Settings(BaseSettings):
@@ -20,9 +29,12 @@ class Settings(BaseSettings):
     judge_timeout: float = 8.0
     gen_timeout: float = 60.0
     judge_max_tokens: int = 400
-    gen_max_tokens: int | None = None
+    # 引导语本就短；不设上限时单条回复可能失控（附录 B6.6）
+    gen_max_tokens: int | None = 400
     summary_timeout: float = 15.0
     summary_max_tokens: int = 600
+    # 单轮硬超时：判定 + 生成 + 护栏重写全部计入
+    turn_timeout: float = 30.0
 
     # 状态机
     wrong_threshold: int = 2
@@ -58,8 +70,18 @@ class Settings(BaseSettings):
     # 存储
     database_url: str = "sqlite+aiosqlite:///./data/app.db"
 
+    # 速率与并发（附录 B6.3）。进程内滑动窗口 + 信号量，不引 Redis。
+    rate_limit_enabled: bool = True
+    rate_limit_per_min: int = 10
+    rate_limit_per_hour: int = 60
+    llm_max_concurrency: int = 10
+    llm_slot_timeout: float = 20.0
+
+    # 输入侧过滤（附录 B6.4）。敏感词按逗号分隔，留空表示不启用词表。
+    input_blocked_terms: str = ""
+
     # 会话
-    session_secret: str = "dev-only-change-me"
+    session_secret: str = DEFAULT_SESSION_SECRET
     cookie_name: str = "ta_student"
     cookie_max_age: int = 60 * 60 * 24 * 30
 
@@ -72,3 +94,28 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def ensure_secure_settings(settings: Settings) -> None:
+    """启动自检（附录 B6.2 / PRD G1）。
+
+    默认密钥是公开的：知道它的人可以签发任意 ``student_id`` 的 cookie，
+    直接读到别人的全部对话。因此默认值必须**拒绝启动**，不能只告警。
+    长度不足只告警——局域网演示环境里 16 位内的人类可读密钥仍然可用。
+
+    独立成普通函数而不是写进 lifespan，是为了能单测：
+    ``TestClient(app)`` 非上下文用法不会触发 lifespan。
+    """
+    secret = (settings.session_secret or "").strip()
+    if not secret or secret == DEFAULT_SESSION_SECRET:
+        raise RuntimeError(
+            "SESSION_SECRET 仍是默认值（或为空），服务拒绝启动。"
+            "请在 .env 中把它改成一个随机的长字符串，例如："
+            "python -c \"import secrets; print(secrets.token_urlsafe(32))\""
+        )
+    if len(secret) < _MIN_SECRET_LEN:
+        logger.warning(
+            "SESSION_SECRET 只有 %s 个字符，建议至少 %s 个随机字符",
+            len(secret),
+            _MIN_SECRET_LEN,
+        )

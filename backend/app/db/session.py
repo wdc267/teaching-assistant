@@ -48,6 +48,7 @@ _ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("sessions", "task", "VARCHAR(60)"),
     ("sessions", "task_card", "TEXT"),
     ("messages", "core_confusion", "VARCHAR(100)"),
+    ("messages", "usage_json", "TEXT"),
     ("kb_books", "embedding_model", "VARCHAR(100)"),
 ]
 
